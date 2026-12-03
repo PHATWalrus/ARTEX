@@ -22,6 +22,9 @@
 # This overlay swaps those three host bind mounts for Docker-managed named
 # volumes, which live inside the Docker VM's own filesystem where the server's
 # chown/chmod take effect, so isolation stays ENABLED (no -dev-insecure-no-isolation).
+# It also overrides artex-runner to mount the same named `data` volume at
+# /app/data so the panel, runner, worker, and egress proxy all share one tree
+# (avoiding both the fresh-install subpath deadlock and hardcoded volume names).
 # The default docker-compose.yml is left untouched, so native-Linux installs,
 # where host bind mounts work, keep their ./data, ./keys and ./skills directories.
 #
@@ -39,6 +42,18 @@ services:
       - data:/app/data
       - keys:/app/keys
       - skills:/app/skills
+
+  artex-runner:
+    # Replace the base ./data/tasks and ./data/egress-audit host bind mounts with
+    # the shared `data` volume root. Mounting /app/data directly avoids subpath
+    # creation failures on fresh installs and lets the runner discover the exact
+    # project-prefixed volume path from Docker Mounts[] at runtime.
+    volumes: !override
+      - ${ARTEX_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+      - data:/app/data
+    environment:
+      ARTEX_HOST_WORKSPACE_ROOT: ""
+      ARTEX_HOST_AUDIT_ROOT: ""
 
 volumes:
   data:
