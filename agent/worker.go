@@ -278,6 +278,13 @@ const ExecTaskEnv = "ARTEX_EXEC_TASK"
 // taskEnv returns the ExecTaskEnv entry for taskID.
 func taskEnv(taskID int64) string { return ExecTaskEnv + "=" + strconv.FormatInt(taskID, 10) }
 
+func sandboxAwareProxyEnv(proxyAddr, caCert string) []string {
+	if SandboxRequired() {
+		return nil
+	}
+	return proxyEnv(proxyAddr, caCert)
+}
+
 // workerDefaultTmpl is the built-in EDITABLE body (section [A]) of the worker
 // system prompt, seeded into agent_prompts. The trafficTool block and the
 // intermediate artifact output rules are NOT here — they are code-owned and
@@ -733,8 +740,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
 		WebSearchProxy:        w.webSearch.Proxy,
 		// Bash subcommands' HTTP goes through the recording proxy + trusts its CA by
-		// default (tools need no -x/-k).
-		BashEnv:    append(proxyEnv(w.proxyAddr, w.proxyCACert), taskEnv(taskID)),
+		// default when running locally; in sandbox mode Bash executes inside the
+		// worker container behind its own egress proxy without the panel CA file.
+		BashEnv:    append(sandboxAwareProxyEnv(w.proxyAddr, w.proxyCACert), taskEnv(taskID)),
 		WorkingDir: runDir,
 		MaxTurns:   w.turnCap(ctx), // 0 = unlimited (configurable in agent management); clamped by the intent budget
 		// Wall-clock budget, judged at turn boundaries without interrupting mid-flight;

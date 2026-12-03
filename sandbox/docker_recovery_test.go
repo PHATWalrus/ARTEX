@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync/atomic"
 	"testing"
 )
@@ -83,5 +84,79 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 	res, err := b.Exec(ctx, "t1", ExecRequest{Argv: []string{"true"}, TimeoutMS: 1000})
 	if err != nil || res.ExitCode != 0 {
 		t.Fatalf("Exec after recovery = %+v, %v", res, err)
+	}
+}
+
+func TestResolveHostRootMatchesExactAndAncestorMounts(t *testing.T) {
+	ctx := context.Background()
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" {
+		t.Skip("hostname unavailable")
+	}
+
+	cases := []struct {
+		name       string
+		mounts     []map[string]string
+		wantWS     string
+		wantAudit  string
+	}{
+		{
+			name: "parent named volume mount (arbitrary project name)",
+			mounts: []map[string]string{
+				{"Destination": "/app/data", "Source": "/var/lib/docker/volumes/artexx_data/_data"},
+			},
+			wantWS:    "/var/lib/docker/volumes/artexx_data/_data/tasks",
+			wantAudit: "/var/lib/docker/volumes/artexx_data/_data/egress-audit",
+		},
+		{
+			name: "exact bind mounts",
+			mounts: []map[string]string{
+				{"Destination": "/app/data/tasks", "Source": "/host/repo/data/tasks"},
+				{"Destination": "/app/data/egress-audit", "Source": "/host/repo/data/egress-audit"},
+			},
+			wantWS:    "/host/repo/data/tasks",
+			wantAudit: "/host/repo/data/egress-audit",
+		},
+		{
+			name: "exact mount wins over ancestor mount",
+			mounts: []map[string]string{
+				{"Destination": "/app/data", "Source": "/var/lib/docker/volumes/artex_data/_data"},
+				{"Destination": "/app/data/tasks", "Source": "/host/override/tasks"},
+			},
+			wantWS:    "/host/override/tasks",
+			wantAudit: "/var/lib/docker/volumes/artex_data/_data/egress-audit",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewDockerBackend(DockerConfig{
+				WorkspaceRoot:     "/app/data/tasks",
+				HostWorkspaceRoot: "./data/tasks",
+				AuditRoot:         "/app/data/egress-audit",
+				HostAuditRoot:     "./data/egress-audit",
+			})
+			fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/containers/"+hostname+"/json" {
+					_ = json.NewEncoder(w).Encode(map[string]any{"Mounts": tc.mounts})
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			t.Cleanup(fake.Close)
+			transport := b.http.Transport.(*http.Transport)
+			transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", fake.Listener.Addr().String())
+			}
+			t.Cleanup(transport.CloseIdleConnections)
+
+			if got := b.resolveHostWorkspaceRoot(ctx); got != tc.wantWS {
+				t.Errorf("resolveHostWorkspaceRoot = %q, want %q", got, tc.wantWS)
+			}
+			if got := b.resolveHostAuditRoot(ctx); got != tc.wantAudit {
+				t.Errorf("resolveHostAuditRoot = %q, want %q", got, tc.wantAudit)
+			}
+		})
 	}
 }

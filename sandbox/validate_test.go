@@ -18,6 +18,12 @@ func TestValidateEnvRefusesReservedNames(t *testing.T) {
 			t.Errorf("FilterPanelEnv kept %s: %v", k, got)
 		}
 	}
+	for _, k := range []string{"HOME", "XDG_CACHE_HOME", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
+		"REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS"} {
+		if got := FilterPanelEnv([]string{k + "=/app/data/traffic/_ca/mitmproxy-ca-cert.pem", "KEEP=1"}); len(got) != 1 || got["KEEP"] != "1" {
+			t.Errorf("FilterPanelEnv kept panel-only var %s: %v", k, got)
+		}
+	}
 	if err := ValidateEnv(map[string]string{"PYTHONUNBUFFERED": "1", "LANGUAGE": "en", "ENVIRONMENT": "x"}); err != nil {
 		t.Fatalf("ordinary names refused: %v", err)
 	}

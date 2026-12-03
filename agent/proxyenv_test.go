@@ -3,6 +3,8 @@ package agent
 import (
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 func TestProxyEnvEmptyIsNil(t *testing.T) {
@@ -71,4 +73,16 @@ func TestProxyEnvMarksOnlyTheRecordingProxy(t *testing.T) {
 	}
 	check(proxyEnv("http://127.0.0.1:8788", "/data/ca.pem"), "http://artex-pace:artex-pace@127.0.0.1:8788", "capture on")
 	check(proxyEnv("http://u:p@10.0.0.1:3128", ""), "http://u:p@10.0.0.1:3128", "capture off")
+}
+
+func TestSandboxAwareProxyEnvSkipsPanelProxyInSandboxMode(t *testing.T) {
+	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
+	t.Cleanup(func() { SetSandboxExecutor(nil) })
+	if env := sandboxAwareProxyEnv("http://127.0.0.1:8788", "/app/data/traffic/_ca/mitmproxy-ca-cert.pem"); env != nil {
+		t.Fatalf("sandboxAwareProxyEnv in required mode = %v, want nil", env)
+	}
+	SetSandboxExecutor(nil)
+	if env := sandboxAwareProxyEnv("http://127.0.0.1:8788", "/data/ca.pem"); len(env) == 0 {
+		t.Fatal("sandboxAwareProxyEnv outside sandbox mode returned empty env")
+	}
 }

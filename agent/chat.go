@@ -214,7 +214,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 
 	var bashEnv []string
 	if !isOrchestrationChatAgent(agentKey) {
-		bashEnv = proxyEnv(c.proxyAddr, c.proxyCACert) // Bash subcommands go through the proxy + trust the CA by default
+		bashEnv = sandboxAwareProxyEnv(c.proxyAddr, c.proxyCACert) // Bash subcommands go through the proxy + trust its CA when running locally
 	}
 
 	systemPrompt := chatSystem(agentKey, c.workDir, sessionWorkDir)

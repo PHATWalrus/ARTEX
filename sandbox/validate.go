@@ -140,9 +140,13 @@ func FilterPanelEnv(kvs []string) map[string]string {
 		if !ok || !isValidEnvName(k) || IsForbiddenEnvName(k) || isReservedEnvName(k) || len(v) > MaxEnvValueBytes || strings.IndexByte(v, 0) >= 0 {
 			continue
 		}
-		// Never override worker home variables from panel process env.
+		// Never override worker home or panel-local MITM CA variables from panel process env.
+		// Worker containers reach targets through their own egress proxy (not the panel's
+		// MITM proxy), and the panel's CA cert path is not mounted inside workers.
 		switch toUpperFast(k) {
-		case "HOME", "XDG_CACHE_HOME":
+		case "HOME", "XDG_CACHE_HOME",
+			"SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
+			"GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS":
 			continue
 		}
 		out[k] = v

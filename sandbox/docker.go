@@ -549,45 +549,47 @@ func (b *DockerBackend) reclaimNameHolder(ctx context.Context, name string, spec
 }
 
 func (b *DockerBackend) resolveHostWorkspaceRoot(ctx context.Context) string {
-	if filepath.IsAbs(b.cfg.HostWorkspaceRoot) && b.cfg.HostWorkspaceRoot != b.cfg.WorkspaceRoot {
-		return b.cfg.HostWorkspaceRoot
+	b.mu.Lock()
+	configured := b.cfg.HostWorkspaceRoot
+	wsRoot := b.cfg.WorkspaceRoot
+	b.mu.Unlock()
+	resolved, fromMounts := b.resolveHostRoot(ctx, wsRoot, configured)
+	if fromMounts {
+		b.mu.Lock()
+		b.cfg.HostWorkspaceRoot = resolved
+		b.mu.Unlock()
 	}
-	// When running inside Docker (artex-runner container), inspect our own container
-	// mounts via the Docker API to discover the exact host path backing WorkspaceRoot.
-	hostname, err := os.Hostname()
-	if err == nil && hostname != "" {
-		resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(hostname)+"/json", nil)
-		if err == nil {
-			defer resp.Body.Close()
-			if resp.StatusCode == http.StatusOK {
-				var info struct {
-					Mounts []struct {
-						Source      string `json:"Source"`
-						Destination string `json:"Destination"`
-					} `json:"Mounts"`
-				}
-				if json.NewDecoder(resp.Body).Decode(&info) == nil {
-					cleanWS := filepath.Clean(b.cfg.WorkspaceRoot)
-					for _, m := range info.Mounts {
-						if filepath.Clean(m.Destination) == cleanWS && m.Source != "" {
-							b.cfg.HostWorkspaceRoot = m.Source
-							return m.Source
-						}
-					}
-				}
-			}
-		}
-	}
-	if abs, err := filepath.Abs(b.cfg.HostWorkspaceRoot); err == nil {
-		return abs
-	}
-	return b.cfg.HostWorkspaceRoot
+	return resolved
 }
 
 func (b *DockerBackend) resolveHostAuditRoot(ctx context.Context) string {
-	if filepath.IsAbs(b.cfg.HostAuditRoot) && b.cfg.HostAuditRoot != b.cfg.AuditRoot {
-		return b.cfg.HostAuditRoot
+	b.mu.Lock()
+	configured := b.cfg.HostAuditRoot
+	auditRoot := b.cfg.AuditRoot
+	b.mu.Unlock()
+	resolved, fromMounts := b.resolveHostRoot(ctx, auditRoot, configured)
+	if fromMounts {
+		b.mu.Lock()
+		b.cfg.HostAuditRoot = resolved
+		b.mu.Unlock()
 	}
+	return resolved
+}
+
+// resolveHostRoot maps containerRoot (e.g. /app/data/tasks) to the Docker host
+// path used in worker/proxy Binds. When configuredHostRoot is already an
+// explicit absolute path distinct from containerRoot, it is used directly.
+// Otherwise it inspects this runner container's Mounts[] via Docker API and
+// matches either an exact mount destination or the longest ancestor mount
+// (e.g. named volume `data` mounted at /app/data -> <Source>/tasks), so
+// Docker Desktop named volumes work for any COMPOSE_PROJECT_NAME.
+func (b *DockerBackend) resolveHostRoot(ctx context.Context, containerRoot, configuredHostRoot string) (string, bool) {
+	cleanRoot := filepath.Clean(containerRoot)
+	if filepath.IsAbs(configuredHostRoot) && filepath.Clean(configuredHostRoot) != cleanRoot {
+		return configuredHostRoot, false
+	}
+	// When running inside Docker (artex-runner container), inspect our own container
+	// mounts via the Docker API to discover the exact host path backing containerRoot.
 	hostname, err := os.Hostname()
 	if err == nil && hostname != "" {
 		resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(hostname)+"/json", nil)
@@ -601,21 +603,37 @@ func (b *DockerBackend) resolveHostAuditRoot(ctx context.Context) string {
 					} `json:"Mounts"`
 				}
 				if json.NewDecoder(resp.Body).Decode(&info) == nil {
-					cleanAudit := filepath.Clean(b.cfg.AuditRoot)
+					bestLen := -1
+					bestSource := ""
 					for _, m := range info.Mounts {
-						if filepath.Clean(m.Destination) == cleanAudit && m.Source != "" {
-							b.cfg.HostAuditRoot = m.Source
-							return m.Source
+						if m.Source == "" || m.Destination == "" {
+							continue
 						}
+						cleanDest := filepath.Clean(m.Destination)
+						rel, relErr := filepath.Rel(cleanDest, cleanRoot)
+						if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+							continue
+						}
+						if len(cleanDest) > bestLen {
+							bestLen = len(cleanDest)
+							if rel == "." {
+								bestSource = m.Source
+							} else {
+								bestSource = filepath.Join(m.Source, rel)
+							}
+						}
+					}
+					if bestSource != "" {
+						return bestSource, true
 					}
 				}
 			}
 		}
 	}
-	if abs, err := filepath.Abs(b.cfg.HostAuditRoot); err == nil {
-		return abs
+	if abs, err := filepath.Abs(configuredHostRoot); err == nil {
+		return abs, false
 	}
-	return b.cfg.HostAuditRoot
+	return configuredHostRoot, false
 }
 
 func (b *DockerBackend) hostTaskDir(ctx context.Context, taskID string) string {
