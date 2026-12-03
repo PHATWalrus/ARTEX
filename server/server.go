@@ -880,6 +880,8 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "POST /api/workspace/upload", perm.Authenticated, s.wsUpload)
 	s.handle(mux, "GET /api/tasks/{id}/scope", perm.Authenticated, s.taskScopeList)
 	s.handle(mux, "POST /api/tasks/{id}/scope", perm.Authenticated, s.taskScopeAdd)
+	s.handle(mux, "POST /api/tasks/{id}/scope/approve-all", perm.Authenticated, s.taskScopeApproveAll)
+	s.handle(mux, "POST /api/tasks/{id}/scope/{sid}/approve", perm.Authenticated, s.taskScopeApprove)
 	s.handle(mux, "DELETE /api/tasks/{id}/scope/{sid}", perm.Authenticated, s.taskScopeDelete)
 	s.handle(mux, "GET /api/tasks/{id}/goals", perm.Authenticated, s.listGoals)                       // goal management: list all goals of this task
 	s.handle(mux, "POST /api/tasks/{id}/goals", perm.Authenticated, s.addGoal)                        // goal management: human-added goal (revives the task)
@@ -2407,6 +2409,55 @@ func (s *Server) taskScopeDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+func (s *Server) taskScopeApprove(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	as := s.m.Assets()
+	if as == nil {
+		writeErr(w, 503, "asset store not enabled")
+		return
+	}
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	scopeID, err := strconv.ParseInt(r.PathValue("sid"), 10, 64)
+	if err != nil {
+		writeErr(w, 400, "invalid scope id")
+		return
+	}
+	ts, found, err := as.ApproveTaskScope(taskID, scopeID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if !found {
+		writeErr(w, 404, "scope row not found")
+		return
+	}
+	writeJSON(w, 200, ts)
+}
+
+func (s *Server) taskScopeApproveAll(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	as := s.m.Assets()
+	if as == nil {
+		writeErr(w, 503, "asset store not enabled")
+		return
+	}
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	approved, err := as.ApproveAllTaskScope(taskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "approved": approved})
 }
 
 func (s *Server) frontier(w http.ResponseWriter, r *http.Request) {

@@ -91,6 +91,8 @@ export type OverviewTabAction =
   | { type: "scopeLoaded"; rows: TaskScopeRow[] }
   | { type: "scopeFormChanged"; patch: Partial<ScopeForm> }
   | { type: "scopeAdded" }
+  | { type: "scopeApproved"; row: TaskScopeRow }
+  | { type: "scopeAllApproved"; taskId: number }
   | { type: "scopeRemoved"; id: TaskScopeRow["id"] }
   // Goals
   | { type: "goalsLoaded"; goals: TaskGoal[] }
@@ -171,6 +173,24 @@ export function overviewTabReducer(state: OverviewTabState, action: OverviewTabA
       return { ...state, scope: { ...state.scope, form: { ...state.scope.form, ...action.patch } } };
     case "scopeAdded":
       return { ...state, scope: { ...state.scope, form: { ...state.scope.form, value: "" } } };
+    case "scopeApproved":
+      return {
+        ...state,
+        scope: {
+          ...state.scope,
+          rows: state.scope.rows.map((s) => (s.id === action.row.id ? action.row : s)),
+        },
+      };
+    case "scopeAllApproved":
+      return {
+        ...state,
+        scope: {
+          ...state.scope,
+          rows: state.scope.rows.map((s) =>
+            s.task_id === action.taskId ? { ...s, approved_by_operator: true } : s,
+          ),
+        },
+      };
     case "scopeRemoved":
       return { ...state, scope: { ...state.scope, rows: state.scope.rows.filter((s) => s.id !== action.id) } };
 

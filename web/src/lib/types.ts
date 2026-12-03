@@ -362,7 +362,7 @@ export interface WorkspaceFile {
   content?: string;
 }
 
-// One row of a task's test scope (coverage denominator; coverage scope, not enforced).
+// One row of a task's test scope (coverage denominator and, once operator-approved, sandbox egress allowlist).
 export interface TaskScopeRow {
   id: number;
   task_id: number;
@@ -374,6 +374,7 @@ export interface TaskScopeRow {
   value?: string;
   source: "auto" | "agent" | "manual";
   reason?: string;
+  approved_by_operator?: boolean;
 }
 
 export type CompanyScopeKind = "domain" | "ip" | "cidr" | "icp" | "keyword";

@@ -274,6 +274,32 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
+  const approveScope = async (row: TaskScopeRow) => {
+    dispatch({ type: "request/started", key: "scope" });
+    try {
+      const updated = await api.approveTaskScope(taskId, row.id);
+      dispatch({ type: "scopeApproved", row: updated });
+      await loadScope();
+    } catch (e) {
+      dispatch({ type: "request/failed", key: "scope", error: e instanceof Error ? e.message : t("Failed to approve") });
+    } finally {
+      dispatch({ type: "request/finished", key: "scope" });
+    }
+  };
+
+  const approveAllScope = async () => {
+    dispatch({ type: "request/started", key: "scope" });
+    try {
+      await api.approveAllTaskScope(taskId);
+      dispatch({ type: "scopeAllApproved", taskId: Number(taskId) });
+      await loadScope();
+    } catch (e) {
+      dispatch({ type: "request/failed", key: "scope", error: e instanceof Error ? e.message : t("Failed to approve") });
+    } finally {
+      dispatch({ type: "request/finished", key: "scope" });
+    }
+  };
+
   const removeScope = async (row: TaskScopeRow) => {
     dispatch({ type: "scopeRemoved", id: row.id });
     try {
@@ -813,13 +839,16 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           )}
         </CardContent>
       </Card>
-      {/* Test scope: coverage denominator (coverage scope, not enforced); can be edited manually. */}
+      {/* Test scope: coverage denominator and operator-approved sandbox egress allowlist. */}
       <Card>
         <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-base">
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">
             <ShieldCheckIcon className="size-4 text-emerald-500" /> {t("Test scope")}
             <span className="text-muted-foreground text-xs font-normal">
-              {t("(coverage scope, not enforced, {count} in total)", { count: scope.length })}
+              {t("({approved} egress-approved, {count} in total)", {
+                approved: scope.filter((r) => r.approved_by_operator).length,
+                count: scope.length,
+              })}
             </span>
           </CardTitle>
         </CardHeader>
@@ -869,6 +898,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             >
               <PlusIcon className="size-3.5" /> {t("Add")}
             </Button>
+            {scope.some((r) => r.task_id.toString() === taskId && !r.approved_by_operator) && (
+              <Button size="sm" variant="outline" disabled={scopeBusy} onClick={() => void approveAllScope()}>
+                <CheckIcon className="size-3.5 text-emerald-500" /> {t("Approve all")}
+              </Button>
+            )}
             {scopeErr && <span className="text-xs text-red-500">{scopeErr}</span>}
           </div>
           {/* Scope list */}
@@ -880,16 +914,38 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                     {SCOPE_KIND_LABELS[row.kind]}
                   </span>
                   <span className="min-w-0 flex-1 truncate font-mono text-xs">{scopeValue(row)}</span>
+                  <span
+                    className={
+                      row.approved_by_operator
+                        ? "shrink-0 rounded bg-emerald-500/10 px-1.5 py-0.5 text-xs text-emerald-600 dark:text-emerald-400"
+                        : "shrink-0 rounded bg-amber-500/10 px-1.5 py-0.5 text-xs text-amber-600 dark:text-amber-400"
+                    }
+                  >
+                    {row.approved_by_operator ? t("Egress approved") : t("Unapproved")}
+                  </span>
                   <span className="text-muted-foreground shrink-0 text-xs">{SCOPE_SOURCE_LABELS[row.source]}</span>
                   {row.task_id.toString() === taskId ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      onClick={() => void removeScope(row)}
-                    >
-                      <Trash2Icon className="size-3.5 text-red-500" />
-                    </Button>
+                    <>
+                      {!row.approved_by_operator && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="h-6 shrink-0 px-1.5 text-xs text-emerald-600 hover:text-emerald-700"
+                          disabled={scopeBusy}
+                          onClick={() => void approveScope(row)}
+                        >
+                          <CheckIcon className="size-3.5" /> {t("Approve")}
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 shrink-0 px-1.5"
+                        onClick={() => void removeScope(row)}
+                      >
+                        <Trash2Icon className="size-3.5 text-red-500" />
+                      </Button>
+                    </>
                   ) : (
                     <span className="text-muted-foreground shrink-0 text-xs">{t("Inherited")}</span>
                   )}

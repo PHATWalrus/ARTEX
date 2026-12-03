@@ -1579,12 +1579,39 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       task_id: mockTaskAssetID(seg[1]) ?? Number(seg[1]),
       kind,
       source: "manual",
+      approved_by_operator: true,
     };
     if (kind === "root_domain" || kind === "subdomain") row.domain = value;
     else if (kind === "ip" || kind === "cidr") row.net = value;
     else row.value = value;
     mockTaskScopes.set(seg[1], [...current, row]);
     return row;
+  }
+  if (seg[0] === "tasks" && seg[2] === "scope" && seg[3] === "approve-all" && seg.length === 4 && m === "POST") {
+    const rows = mockTaskScopes.get(seg[1]) ?? [];
+    let approved = 0;
+    mockTaskScopes.set(
+      seg[1],
+      rows.map((row) => {
+        if (row.approved_by_operator) return row;
+        approved++;
+        return { ...row, approved_by_operator: true };
+      }),
+    );
+    return { ok: true, approved };
+  }
+  if (seg[0] === "tasks" && seg[2] === "scope" && seg[4] === "approve" && seg.length === 5 && m === "POST") {
+    const id = Number(seg[3]);
+    let updated: TaskScopeRow | undefined;
+    mockTaskScopes.set(
+      seg[1],
+      (mockTaskScopes.get(seg[1]) ?? []).map((row) => {
+        if (row.id !== id) return row;
+        updated = { ...row, approved_by_operator: true };
+        return updated;
+      }),
+    );
+    return updated ?? { ok: true };
   }
   if (seg[0] === "tasks" && seg[2] === "scope" && seg.length === 4 && m === "DELETE") {
     const id = Number(seg[3]);
