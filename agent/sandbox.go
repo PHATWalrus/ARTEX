@@ -54,6 +54,10 @@ type SandboxRunInfo struct {
 	TaskDir      string // panel host path for /app/data/tasks/<id>
 	ScopeDomains []string
 	ScopeCIDRs   []string
+	// RefreshScope reads approved scope before subsequent commands and dials.
+	RefreshScope func(context.Context) ([]string, []string, error)
+	// NetworkAccessRules only checks declarations. Existing target gates still enforce block rules.
+	NetworkAccessRules NetworkAccessRuleReader
 }
 
 type sandboxCtxKey struct{}
@@ -61,6 +65,22 @@ type sandboxCtxKey struct{}
 // WithSandboxRunInfo attaches per-task sandbox metadata to ctx.
 func WithSandboxRunInfo(ctx context.Context, info SandboxRunInfo) context.Context {
 	return context.WithValue(ctx, sandboxCtxKey{}, info)
+}
+
+// CurrentSandboxRunInfo never falls back to a stale grant after a refresh error.
+func CurrentSandboxRunInfo(ctx context.Context) (SandboxRunInfo, error) {
+	info, ok := SandboxRunInfoFromContext(ctx)
+	if !ok {
+		return info, errors.New("missing task sandbox context")
+	}
+	if info.RefreshScope != nil {
+		var err error
+		info.ScopeDomains, info.ScopeCIDRs, err = info.RefreshScope(ctx)
+		if err != nil {
+			return SandboxRunInfo{}, fmt.Errorf("NETWORK_POLICY_UNAVAILABLE: cannot read task scope: %w", err)
+		}
+	}
+	return info, nil
 }
 
 // SandboxRunInfoFromContext retrieves per-task sandbox metadata from ctx.
@@ -98,6 +118,11 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	info, ok := SandboxRunInfoFromContext(ctx)
 	if !ok || info.TaskID == "" {
 		return sandbox.ExecResponse{}, fmt.Errorf("%w: no task sandbox run info in context (no local fallback)", sandbox.ErrMissingSandboxContext)
+	}
+	var scopeErr error
+	info, scopeErr = CurrentSandboxRunInfo(ctx)
+	if scopeErr != nil {
+		return sandbox.ExecResponse{}, scopeErr
 	}
 	if ex.Runner == nil {
 		err := fmt.Errorf("%w: runner client is not configured", sandbox.ErrRunnerUnavailable)
@@ -204,6 +229,19 @@ func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 	pol, err := sandbox.NewEgressPolicy(info.TaskID, info.ScopeDomains, info.ScopeCIDRs, nil)
 	if err != nil {
 		pol, _ = sandbox.NewEgressPolicy(info.TaskID, nil, nil, nil)
+	}
+	if info.RefreshScope != nil {
+		pol.Reload = func(ctx context.Context) (*sandbox.EgressPolicy, error) {
+			fresh, err := CurrentSandboxRunInfo(context.WithValue(ctx, sandboxCtxKey{}, info))
+			if err != nil {
+				return nil, err
+			}
+			current, err := sandbox.NewEgressPolicy(fresh.TaskID, fresh.ScopeDomains, fresh.ScopeCIDRs, nil)
+			if err != nil {
+				return nil, err
+			}
+			return current, nil
+		}
 	}
 	return pol
 }
