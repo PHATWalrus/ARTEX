@@ -332,12 +332,64 @@ func (b *DockerBackend) startContainer(ctx context.Context, id string) error {
 	return nil
 }
 
+// A create that fails with 409 is usually an artifact of daemon contention:
+// a prior create committed its container while the response never reached
+// this process (leaving the name held by a container we no longer track), or
+// the best-effort remove preceding the create did not take effect. Never
+// fail a task over a name this runner itself owns: adopt the holder when it
+// is provably the container being created, reclaim the name when it is ours
+// but outdated, and surface anything foreign.
+var (
+	errReclaimName       = errors.New("container name held by an outdated runner-managed container")
+	errForeignNameHolder = errors.New("container name held by a container not managed by this runner")
+)
+
 func (b *DockerBackend) createContainer(ctx context.Context, name string, spec map[string]any) (string, error) {
 	resp, err := b.dockerDo(ctx, http.MethodPost, "/containers/create?name="+url.QueryEscape(name), spec)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusConflict {
+		reclaimID, adoptErr := b.adoptContainerByName(ctx, name, spec)
+		if adoptErr == nil {
+			return reclaimID, nil
+		}
+		if !errors.Is(adoptErr, errReclaimName) {
+			return "", fmt.Errorf("create container %s: HTTP 409: %w", name, adoptErr)
+		}
+		// Ours but outdated (or gone between the create and the inspect):
+		// reclaim the name and retry the create exactly once. A second 409
+		// after a successful reclaim is reported, not retried further.
+		//
+		// reclaimID is the inspected holder's ID: the removal targets that
+		// container by ID, never the name, so a foreign container that
+		// takes the name between the inspect and the remove cannot be
+		// deleted by mistake (TOCTOU). An empty reclaimID means the holder
+		// vanished (inspect 404): the name is already free, no remove is
+		// needed before the retry.
+		if reclaimID != "" {
+			if rmErr := b.removeContainer(ctx, reclaimID); rmErr != nil {
+				return "", fmt.Errorf("create container %s: reclaim after HTTP 409: %w", name, rmErr)
+			}
+		}
+		retryResp, retryErr := b.dockerDo(ctx, http.MethodPost, "/containers/create?name="+url.QueryEscape(name), spec)
+		if retryErr != nil {
+			return "", fmt.Errorf("create container %s (retry after 409): %w", name, retryErr)
+		}
+		defer retryResp.Body.Close()
+		if retryResp.StatusCode >= 300 {
+			raw, _ := io.ReadAll(io.LimitReader(retryResp.Body, 4096))
+			return "", fmt.Errorf("create container %s: HTTP %d after reclaim: %s", name, retryResp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		var out struct {
+			ID string `json:"Id"`
+		}
+		if err := json.NewDecoder(retryResp.Body).Decode(&out); err != nil {
+			return "", err
+		}
+		return out.ID, nil
+	}
 	if resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return "", fmt.Errorf("create container %s: HTTP %d: %s", name, resp.StatusCode, string(raw))
@@ -349,6 +401,106 @@ func (b *DockerBackend) createContainer(ctx context.Context, name string, spec m
 		return "", err
 	}
 	return out.ID, nil
+}
+
+// adoptContainerByName resolves the holder of a conflicting container name.
+// It returns the holder's ID when the holder is provably the container the
+// caller was creating (runner trust labels, image, and env all match),
+// errReclaimName when the holder is runner-managed for the same task but
+// outdated (safe to remove by ID and recreate), and errForeignNameHolder when
+// the name belongs to anything this runner did not create (never removed).
+// On errReclaimName the ID is also returned when the holder was inspected, or
+// empty when it vanished (inspect 404: nothing holds the name, no remove is
+// needed before the recreate).
+func (b *DockerBackend) adoptContainerByName(ctx context.Context, name string, spec map[string]any) (string, error) {
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(name)+"/json", nil)
+	if err != nil {
+		return "", fmt.Errorf("inspect conflicting container %s: %w", name, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		// The holder vanished between the conflicting create and this
+		// inspect. Nothing holds the name: let the caller recreate it
+		// without any remove (removing by name here could delete a
+		// foreign container that took the name in the meantime).
+		return "", errReclaimName
+	}
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("inspect conflicting container %s: HTTP %d: %s", name, resp.StatusCode, string(raw))
+	}
+	var info struct {
+		ID     string `json:"Id"`
+		Config struct {
+			Image  string            `json:"Image"`
+			Env    []string          `json:"Env"`
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return "", fmt.Errorf("decode conflicting container %s: %w", name, err)
+	}
+	if info.Config.Labels[LabelManagedBy] != ManagedByRunner {
+		return "", fmt.Errorf("%w (labels %v)", errForeignNameHolder, info.Config.Labels)
+	}
+	// A runner-managed holder for a different task or component belongs to
+	// that task: refuse to adopt or remove it under this name.
+	specLabels, _ := spec["Labels"].(map[string]string)
+	for k, v := range specLabels {
+		if info.Config.Labels[k] != v {
+			return "", fmt.Errorf("%w (labels %v)", errForeignNameHolder, info.Config.Labels)
+		}
+	}
+	specImage, _ := spec["Image"].(string)
+	if specImage == "" || specImage != info.Config.Image {
+		return info.ID, errReclaimName
+	}
+	specEnv, _ := spec["Env"].([]string)
+	if len(specEnv) == 0 {
+		// Nothing to verify against: prefer recreating over adopting blindly.
+		return info.ID, errReclaimName
+	}
+	// Compare every ARTEX_* key for equality, not just the spec's subset: a
+	// spec that REMOVES an ARTEX_* value (e.g. ARTEX_DENY_RULES or
+	// ARTEX_EGRESS_UPSTREAM unset after a scope or policy change) must not
+	// adopt a stale holder that still carries the old value. Non-ARTEX env
+	// (PATH, HOME, injected runtime vars) is ignored: only this runner's own
+	// contract keys decide adoption.
+	holderEnv := make(map[string]string, len(info.Config.Env))
+	for _, e := range info.Config.Env {
+		if k, v, ok := strings.Cut(e, "="); ok && strings.HasPrefix(k, "ARTEX_") {
+			holderEnv[k] = v
+		}
+	}
+	for _, e := range specEnv {
+		k, v, ok := strings.Cut(e, "=")
+		if !ok || !strings.HasPrefix(k, "ARTEX_") {
+			continue
+		}
+		if holderEnv[k] != v {
+			// Same task, outdated configuration (e.g. a proxy created before
+			// a scope change, or still carrying a removed ARTEX_* value):
+			// recreate under the reclaimed name so the adopted container
+			// can never carry a stale scope or policy.
+			return info.ID, errReclaimName
+		}
+	}
+	for k := range holderEnv {
+		foundInSpec := false
+		for _, e := range specEnv {
+			if sk, _, ok := strings.Cut(e, "="); ok && sk == k {
+				foundInSpec = true
+				break
+			}
+		}
+		if !foundInSpec {
+			// The holder carries an ARTEX_* key the spec no longer sets
+			// (unset policy/deny rules): stale, must be recreated.
+			return info.ID, errReclaimName
+		}
+	}
+	log.Printf("[runner] create container %s: name already held by runner-managed container %s; adopting it", name, info.ID)
+	return info.ID, nil
 }
 
 func (b *DockerBackend) resolveHostWorkspaceRoot(ctx context.Context) string {
