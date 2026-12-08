@@ -2032,9 +2032,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Move any pre-task staged uploads into tasks/<id>/main/uploads/ and rewrite
+	// their description/goal paths before seeding the origin fact and starting agents.
+	description, goal := s.adoptStagedTaskUploads(t, req.Description, req.Goal)
 	// Shared post-create flow (seed + seed intent + background goal decomposition + engine.Run), reusing the same launchTask as spawn_task.
 	// launchTask is async internally and never blocks the UI — goal decomposition visibly proceeds in the background.
-	s.launchTask(t, req.Description+" "+req.Goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
+	s.launchTask(t, description+" "+goal, req.SeedFirstIntent != nil && *req.SeedFirstIntent)
 	writeJSON(w, 201, taskDTO(t, s.resolvedTaskStatus(t)))
 }
 
@@ -4838,7 +4841,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			// Splice the list of [absolute paths] of uploaded attachments into the message sent to the agent; it uses them to open files via Read/Bash.
 			// mainDir = the main agent's run directory (its CWD, tasks/<id>/main), the same call as chatUpload's target dir and the agent itself.
 			mainDir := agent.EnsureRunDir(s.m.dir, maTaskID, 0)
-			agentMsg := composeAgentMessage(agentMessage, turn.Attachments, mainDir)
+			agentMsg := composeAgentMessage(agentMessage, turn.Attachments, s.m.dir, mainDir)
 			// Tag the turn for the target gate: the task, the "mainagent" lane and the approval scope.
 			gctx := intercept.WithTaskContext(ctx, t.ID, "mainagent", func(a db.Activity) {
 				a.Worker = "mainagent"

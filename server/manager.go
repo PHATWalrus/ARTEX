@@ -1262,6 +1262,28 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	return task, nil
 }
 
+// UpdateTaskOriginText persists rewritten description/goal (e.g. after staged
+// draft uploads are adopted into the task workspace) before launchTask seeds.
+func (m *Manager) UpdateTaskOriginText(taskID, description, goal string) error {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil
+	}
+	if err := m.pg.UpdateTaskOriginText(id, description, goal); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	task := m.tasks[taskID]
+	m.mu.RUnlock()
+	if task != nil {
+		task.Description = description
+		task.Goal = goal
+	}
+	return nil
+}
+
 // CreateTask creates a task + its exploration and makes it active.
 // timeoutSeconds is the task-level wall-clock budget (0 = no time limit).
 func (m *Manager) CreateTask(description, goal string, llmProfileID *int64, timeoutSeconds, planHeartbeatSeconds int) (*Task, error) {

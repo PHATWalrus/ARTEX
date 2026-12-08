@@ -617,6 +617,13 @@ RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned, patch.Pla
 	return task, nil
 }
 
+// UpdateTaskOriginText updates a task's description and goal in place (used
+// when task creation adopts staged draft uploads into the task's workspace).
+func (d *DB) UpdateTaskOriginText(id int64, description, goal string) error {
+	_, err := d.Exec(`UPDATE tasks SET description=$2, goal=$3 WHERE id=$1 AND deleted_at IS NULL`, id, description, goal)
+	return err
+}
+
 // GetTask returns one alive task (nil if not found/deleted).
 func (d *DB) GetTask(id int64) (*Task, error) {
 	t, err := scanTask(d.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id))

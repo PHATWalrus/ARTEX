@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -145,17 +147,17 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, "Save failed: "+err.Error())
 			return
 		}
-		abs := filepath.Join(base, "uploads", finalName)
+		abs := agent.TaskWorkspaceContainerPath(s.m.dir, filepath.Join(base, "uploads", finalName))
 		out = append(out, chatAttachment{Name: finalName, Path: "uploads/" + finalName, Size: hdr.Size, Abs: abs})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
 
-// composeAgentMessage appends an attachment manifest to the user's message so the agent
-// knows which files were uploaded and where to Read them. baseDir is the agent's working
-// dir (its CWD); we emit ABSOLUTE paths (baseDir + relative) so the agent can Read/Bash
-// them unambiguously regardless of how it interprets relative paths.
-func composeAgentMessage(msg string, atts []chatAttachment, baseDir string) string {
+// composeAgentMessage appends an attachment manifest using the agent-visible
+// workspace path: in ARTEX_SANDBOX=required mode, task uploads under
+// <workDir>/tasks/<id>/main/uploads/... are mounted at /workspace/main/uploads/...
+// inside worker containers.
+func composeAgentMessage(msg string, atts []chatAttachment, workDir, baseDir string) string {
 	if len(atts) == 0 {
 		return msg
 	}
@@ -163,9 +165,198 @@ func composeAgentMessage(msg string, atts []chatAttachment, baseDir string) stri
 	b.WriteString(msg)
 	b.WriteString("\n\n[User-uploaded attachments] (absolute paths; use Read/Bash to view them):")
 	for _, a := range atts {
-		fmt.Fprintf(&b, "\n- %s (%s)", filepath.Join(baseDir, a.Path), humanBytes(a.Size))
+		p := agent.TaskWorkspaceContainerPath(workDir, filepath.Join(baseDir, a.Path))
+		fmt.Fprintf(&b, "\n- %s (%s)", p, humanBytes(a.Size))
 	}
 	return b.String()
+}
+
+// adoptStagedTaskUploads moves any pre-task staged uploads (<workDir>/drafts/<id>/uploads/<name>)
+// referenced in description or goal into the newly created task's workspace
+// (<workDir>/tasks/<taskID>/main/uploads/<name>), then rewrites those references
+// to the agent-visible path (/workspace/main/uploads/<name> in sandbox mode, or
+// <mainDir>/uploads/<name> locally) before launchTask seeds the origin fact.
+func (s *Server) adoptStagedTaskUploads(t *Task, description, goal string) (string, string) {
+	if t == nil || strings.TrimSpace(s.m.dir) == "" {
+		return description, goal
+	}
+	taskNum, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || taskNum <= 0 {
+		return description, goal
+	}
+	workDirs := []string{filepath.Clean(s.m.dir)}
+	if realDir, err := filepath.EvalSymlinks(s.m.dir); err == nil {
+		if cleanReal := filepath.Clean(realDir); cleanReal != workDirs[0] {
+			workDirs = append(workDirs, cleanReal)
+		}
+	}
+	root, err := os.OpenRoot(s.m.dir)
+	if err != nil {
+		return description, goal
+	}
+	defer root.Close()
+	if !rootRealDir(root, "drafts") {
+		return description, goal
+	}
+
+	combined := description + "\n" + goal
+	type stagedRef struct {
+		oldAbs   string
+		draftID  string
+		fileName string
+	}
+	var refs []stagedRef
+	seenOld := map[string]bool{}
+	seenDraftIDs := map[string]bool{}
+
+	for _, wd := range workDirs {
+		prefix := filepath.ToSlash(wd) + "/drafts/"
+		rest := filepath.ToSlash(combined)
+		for {
+			idx := strings.Index(rest, prefix)
+			if idx < 0 {
+				break
+			}
+			after := rest[idx+len(prefix):]
+			slash := strings.IndexByte(after, '/')
+			if slash <= 0 {
+				rest = after
+				continue
+			}
+			draftID := after[:slash]
+			afterDraft := after[slash+1:]
+			rest = afterDraft
+			if !safeChatID.MatchString(draftID) || !strings.HasPrefix(afterDraft, "uploads/") {
+				continue
+			}
+			if seenDraftIDs[draftID] {
+				continue
+			}
+			seenDraftIDs[draftID] = true
+			if !rootRealDir(root, filepath.Join("drafts", draftID)) || !rootRealDir(root, filepath.Join("drafts", draftID, "uploads")) {
+				continue
+			}
+			dir, err := root.Open(filepath.Join("drafts", draftID, "uploads"))
+			if err != nil {
+				continue
+			}
+			entries, err := dir.ReadDir(-1)
+			_ = dir.Close()
+			if err != nil {
+				continue
+			}
+			sort.Slice(entries, func(i, j int) bool {
+				return len(entries[i].Name()) > len(entries[j].Name())
+			})
+			for _, ent := range entries {
+				name := ent.Name()
+				if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+					continue
+				}
+				srcRel := filepath.Join("drafts", draftID, "uploads", name)
+				fi, err := root.Lstat(srcRel)
+				if err != nil || !fi.Mode().IsRegular() || fi.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				for _, matchWd := range workDirs {
+					oldAbs := filepath.Join(matchWd, "drafts", draftID, "uploads", name)
+					if (strings.Contains(description, oldAbs) || strings.Contains(goal, oldAbs)) && !seenOld[oldAbs] {
+						seenOld[oldAbs] = true
+						refs = append(refs, stagedRef{oldAbs: oldAbs, draftID: draftID, fileName: name})
+					}
+				}
+			}
+		}
+	}
+	if len(refs) == 0 {
+		return description, goal
+	}
+
+	mainDir := agent.EnsureRunDir(s.m.dir, taskNum, 0)
+	relMainUploads := filepath.Join("tasks", t.ID, "main", "uploads")
+	if err := ensureRootRealDir(root, relMainUploads, 0o775); err != nil {
+		log.Printf("[upload] task %s ensure uploads dir: %v", t.ID, err)
+		return description, goal
+	}
+
+	type movedKey struct{ draftID, fileName string }
+	movedDest := map[movedKey]string{}
+	cleanupDrafts := map[string]bool{}
+	var replacePairs []string
+
+	// Sort longest oldAbs first so Strings.NewReplacer never splits longer matches.
+	sort.Slice(refs, func(i, j int) bool {
+		return len(refs[i].oldAbs) > len(refs[j].oldAbs)
+	})
+	for _, ref := range refs {
+		k := movedKey{draftID: ref.draftID, fileName: ref.fileName}
+		newPath, ok := movedDest[k]
+		if !ok {
+			srcRel := filepath.Join("drafts", ref.draftID, "uploads", ref.fileName)
+			dstRel, finalName, err := uniqueRootUploadPath(root, relMainUploads, ref.fileName)
+			if err != nil {
+				log.Printf("[upload] task %s allocate destination for %s: %v", t.ID, ref.fileName, err)
+				continue
+			}
+			if err := moveRootUpload(root, srcRel, dstRel); err != nil {
+				log.Printf("[upload] task %s move staged upload %s: %v", t.ID, ref.fileName, err)
+				continue
+			}
+			_ = root.Chmod(dstRel, 0o644)
+			newPath = agent.TaskWorkspaceContainerPath(s.m.dir, filepath.Join(mainDir, "uploads", finalName))
+			movedDest[k] = newPath
+			cleanupDrafts[ref.draftID] = true
+		}
+		replacePairs = append(replacePairs, ref.oldAbs, newPath)
+	}
+	for draftID := range cleanupDrafts {
+		_ = root.Remove(filepath.Join("drafts", draftID, "uploads"))
+		_ = root.Remove(filepath.Join("drafts", draftID))
+	}
+	if len(replacePairs) == 0 {
+		return description, goal
+	}
+	replacer := strings.NewReplacer(replacePairs...)
+	newDesc := replacer.Replace(description)
+	newGoal := replacer.Replace(goal)
+	if newDesc != description || newGoal != goal {
+		if err := s.m.UpdateTaskOriginText(t.ID, newDesc, newGoal); err != nil {
+			log.Printf("[upload] task %s update origin text: %v", t.ID, err)
+		}
+	}
+	return newDesc, newGoal
+}
+
+func rootRealDir(root *os.Root, rel string) bool {
+	fi, err := root.Lstat(rel)
+	return err == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0
+}
+
+func moveRootUpload(root *os.Root, srcRel, dstRel string) error {
+	if err := root.Rename(srcRel, dstRel); err == nil {
+		return nil
+	}
+	src, err := root.Open(srcRel)
+	if err != nil {
+		return err
+	}
+	dst, err := root.OpenFile(dstRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		_ = src.Close()
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = src.Close()
+		_ = dst.Close()
+		_ = root.Remove(dstRel)
+		return err
+	}
+	_ = src.Close()
+	if err := dst.Close(); err != nil {
+		_ = root.Remove(dstRel)
+		return err
+	}
+	return root.Remove(srcRel)
 }
 
 // userActivityWithAttachments builds the persisted 'user' activity. With attachments,

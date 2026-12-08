@@ -117,6 +117,31 @@ func (w *workRoot) displayDir() string {
 	return w.dir
 }
 
+// TaskWorkspaceContainerPath maps a host path under <workDir>/tasks/<taskID>(/<subpath>)?
+// to /workspace(/<subpath>)? when ARTEX_SANDBOX=required is active, and
+// returns targetPath unchanged otherwise (including non-task paths like sessions/).
+func TaskWorkspaceContainerPath(workDir, targetPath string) string {
+	if !SandboxRequired() || strings.TrimSpace(workDir) == "" || strings.TrimSpace(targetPath) == "" {
+		return targetPath
+	}
+	absWork, err := filepath.Abs(workDir)
+	if err != nil {
+		return targetPath
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return targetPath
+	}
+	rel, err := filepath.Rel(absWork, absTarget)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return targetPath
+	}
+	if mapped := sandboxContainerDir(rel); mapped != "" {
+		return mapped
+	}
+	return targetPath
+}
+
 // sandboxContainerDir maps <base>/tasks/<taskID>(/<subpath>)? to /workspace(/<subpath>)?
 // when sandbox mode is active so file tools accept the container path shown in
 // agent prompts without leaking or refusing it.
