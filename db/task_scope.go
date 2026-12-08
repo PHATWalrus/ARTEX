@@ -396,6 +396,106 @@ func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
 	return true, nil
 }
 
+// ApproveTaskScope marks an existing task_scope row as operator-approved
+// (approved_by_operator=true, expanded=false) from an authenticated operator API
+// path. For company grants, it also snapshots the company's approved rules into
+// task_scope_egress inside the same transaction.
+func (s *AssetStore) ApproveTaskScope(taskID, scopeID int64) (TaskScope, bool, error) {
+	if taskID <= 0 || scopeID <= 0 {
+		return TaskScope{}, false, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return TaskScope{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var ts TaskScope
+	var companyID int64
+	err = tx.QueryRow(`
+UPDATE task_scope
+SET approved_by_operator = TRUE, expanded = FALSE
+WHERE id = $1 AND task_id = $2
+RETURNING id, kind, COALESCE(company_id,0), COALESCE(domain,''), COALESCE(net::text,''),
+          COALESCE(value,''), source, COALESCE(reason,''), COALESCE(expanded,false),
+          COALESCE(approved_by_operator,false)`,
+		scopeID, taskID,
+	).Scan(&ts.ID, &ts.Kind, &companyID, &ts.Domain, &ts.Net, &ts.Value, &ts.Source, &ts.Reason, &ts.Expanded, &ts.ApprovedByOperator)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TaskScope{}, false, nil
+	}
+	if err != nil {
+		return TaskScope{}, false, err
+	}
+	ts.TaskID = taskID
+	if companyID > 0 {
+		ts.CompanyID = &companyID
+		if ts.Kind == "company" {
+			if err := snapshotCompanyEgress(tx, taskID, []int64{companyID}); err != nil {
+				return TaskScope{}, false, fmt.Errorf("record company egress snapshot: %w", err)
+			}
+			_ = tx.QueryRow(`SELECT COALESCE(name,'') FROM companies WHERE id=$1`, companyID).Scan(&ts.CompanyName)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return TaskScope{}, false, err
+	}
+	return ts, true, nil
+}
+
+// ApproveAllTaskScope marks every unapproved task_scope row of taskID as
+// operator-approved from an authenticated operator API path, snapshotting any
+// newly approved company grants into task_scope_egress in the same transaction.
+func (s *AssetStore) ApproveAllTaskScope(taskID int64) (int, error) {
+	if taskID <= 0 {
+		return 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := tx.Query(`
+UPDATE task_scope
+SET approved_by_operator = TRUE, expanded = FALSE
+WHERE task_id = $1 AND NOT COALESCE(approved_by_operator, FALSE)
+RETURNING kind, COALESCE(company_id, 0)`,
+		taskID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	var companyIDs []int64
+	seenCompany := map[int64]bool{}
+	for rows.Next() {
+		var kind string
+		var cid int64
+		if err := rows.Scan(&kind, &cid); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		count++
+		if kind == "company" && cid > 0 && !seenCompany[cid] {
+			seenCompany[cid] = true
+			companyIDs = append(companyIDs, cid)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if len(companyIDs) > 0 {
+		if err := snapshotCompanyEgress(tx, taskID, companyIDs); err != nil {
+			return 0, fmt.Errorf("record company egress snapshot: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 // ListTaskScope returns all scope rows for a task.
 func (s *AssetStore) ListTaskScope(taskID int64) ([]TaskScope, error) {
 	rows, err := s.db.Query(`
