@@ -246,15 +246,35 @@ func TestSessionsWithoutBashOfferNoBackgroundTaskTools(t *testing.T) {
 	})
 }
 
-func TestHasBashTool(t *testing.T) {
-	if hasBashTool(nil) {
-		t.Fatal("nil tool list reported a Bash tool")
+func TestHasShellTool(t *testing.T) {
+	if hasShellTool(nil) {
+		t.Fatal("nil tool list reported a shell tool")
 	}
-	if hasBashTool([]actool.CoreTool{dummyTool("Read"), dummyTool("Grep")}) {
-		t.Fatal("a session without Bash reported one")
+	if hasShellTool([]actool.CoreTool{dummyTool("Read"), dummyTool("Grep")}) {
+		t.Fatal("a session without a shell tool reported one")
 	}
-	if !hasBashTool([]actool.CoreTool{dummyTool("Read"), dummyTool("Bash")}) {
+	if !hasShellTool([]actool.CoreTool{dummyTool("Read"), dummyTool("Bash")}) {
 		t.Fatal("a session with Bash was not detected")
+	}
+	if !hasShellTool(append([]actool.CoreTool{dummyTool("Read")}, actool.ShellSessionTools()...)) {
+		t.Fatal("a session with the interactive shell was not detected")
+	}
+}
+
+// With the sandbox off, an agent whose interactive shell is on keeps the task
+// manager its PTY sessions live on, even when Bash is not bound to it.
+func TestInteractiveShellWithoutBashKeepsTaskManager(t *testing.T) {
+	requireSandboxOffForTest(t)
+	prov := &captureToolNamesProvider{}
+	s := newSession(agentcore.Options{Provider: prov, Tools: actool.ShellSessionTools(), NonStreaming: true, WorkingDir: t.TempDir()})
+	defer s.Close()
+	for _, err := range s.Prompt(t.Context(), "hello") {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := offeredTools(t, prov); !got["TaskList"] {
+		t.Fatalf("a session with shell_open has no task manager (offered: %v)", got)
 	}
 }
 

@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -14,10 +16,11 @@ import (
 )
 
 type taskMCPClient struct {
-	runner  sandbox.MCPRunner
-	taskID  string
-	name    string
-	timeout int
+	runner        sandbox.MCPRunner
+	taskID        string
+	name          string
+	timeout       int
+	onUnavailable func(string, error)
 }
 
 func connectTaskMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
@@ -40,7 +43,7 @@ func connectTaskMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 	if timeout > sandbox.MaxTimeoutMS-10000 {
 		timeout = sandbox.MaxTimeoutMS - 10000
 	}
-	return &taskMCPClient{runner: r, taskID: info.TaskID, name: m.Name, timeout: timeout}, nil
+	return &taskMCPClient{runner: r, taskID: info.TaskID, name: m.Name, timeout: timeout, onUnavailable: ex.OnUnavailable}, nil
 }
 
 // The runner owns the persistent container; an individual agent run cannot
@@ -48,13 +51,24 @@ func connectTaskMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 func (c *taskMCPClient) Close() error { return nil }
 
 func (c *taskMCPClient) request(ctx context.Context, req sandbox.MCPRequest) (sandbox.MCPResponse, error) {
-	info, ok := agent.SandboxRunInfoFromContext(ctx)
+	info, ok := agent.ResolveSandboxRunInfo(ctx)
 	if !ok || info.TaskID != c.taskID {
 		return sandbox.MCPResponse{}, fmt.Errorf("MCP client cannot cross task boundary")
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.timeout)*time.Millisecond)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return sandbox.MCPResponse{}, err
 	}
 	req.Server, req.TimeoutMS = c.name, c.timeout
 	req.ScopeDomains, req.ScopeCIDRs = info.ScopeDomains, info.ScopeCIDRs
 	out, err := c.runner.MCP(ctx, c.taskID, req)
+	if ctx.Err() != nil {
+		return out, ctx.Err()
+	}
+	if sandbox.IsUnavailable(err) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && c.onUnavailable != nil {
+		c.onUnavailable(c.taskID, err)
+	}
 	if err == nil && out.Error != "" {
 		err = fmt.Errorf("MCP: %s", out.Error)
 	}

@@ -665,13 +665,13 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		Provider:        observedProvider,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
-		Tools:           p.webSearch.withSearXNG(withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert)), // WebFetch: route through the recording proxy for traceability; load the proxy CA to verify MITM-re-signed HTTPS certs; every redirect hop is gated
+		Tools:           withWebFetch(ctx, tools, p.proxyAddr, p.proxyCACert), // WebFetch: route through the recording proxy for traceability; load the proxy CA to verify MITM-re-signed HTTPS certs; every redirect hop is gated
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a dedicated egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty = direct.
-		EnableWebSearch:       p.webSearch.normaWebSearch(),
+		EnableWebSearch:       p.webSearch.Enabled,
 		WebSearchBackend:      p.webSearch.Backend,
 		BraveSearchAPIKey:     p.webSearch.BraveKey,
 		TavilySearchAPIKey:    p.webSearch.TavilyKey,
@@ -681,8 +681,8 @@ func (p *Planner) planOnce(ctx context.Context, taskID int64, as *db.AssetStore,
 		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               sandboxAwareProxyEnv(p.proxyAddr, p.proxyCACert), // Bash subcommands go through the proxy + trust its CA when running locally
-		WorkingDir:            taskDir,                              // the main run directory <workDir>/tasks/<taskID>/main
+		BashEnv:               append(sandboxAwareProxyEnv(p.proxyAddr, p.proxyCACert), taskEnv(taskID)), // Bash subcommands go through the proxy + trust its CA when running locally
+		WorkingDir:            taskDir,                                                                  // the main run directory <workDir>/tasks/<taskID>/main
 		ToolOutputDir:         TaskToolOutputDir(p.workDir, taskID, taskDir),
 		MaxTurns:              p.turnCap(ctx), // 0 = unlimited; clamped by task turn budget and forced wrap-up cap
 		MaxDuration:           maxDur,         // 0=unlimited; with a deadline = time remaining until it

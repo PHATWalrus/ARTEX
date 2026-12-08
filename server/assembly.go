@@ -101,7 +101,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				// The browser MCP drives the shared browser the operator can watch and
 				// take over, instead of a private headless one (sharedbrowser.go).
 				dial, shared := m, false
-				if browser != nil && !sandboxBlocksStdioMCP(m) && isSharedBrowserMCP(m) {
+				if browser != nil && isSharedBrowserMCP(m) {
 					if agent.SandboxRequired() && !sharedBrowserAllowedInSandbox(ctx, m) {
 						log.Printf("[sandbox] skipping direct-network shared browser MCP %q (ARTEX_SANDBOX=required requires target_gate=on or explicit browser/egress proxy)", m.Name)
 						continue
@@ -113,7 +113,15 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					}
 					usedSharedBrowser = usedSharedBrowser || shared
 				}
-				cl, err := connectMCP(ctx, dial, priv)
+				var cl mcpClient
+				if shared {
+					// A prepared shared-browser MCP is a narrowly scoped panel-owned
+					// client: it can only reach the run's authenticated loopback CDP
+					// endpoint, and every browser tool is wrapped by sharedBrowserTool.
+					cl, err = connectPreparedSharedBrowserMCP(ctx, dial, priv)
+				} else {
+					cl, err = connectMCP(ctx, dial, priv)
+				}
 				if err != nil {
 					logMCPFailure(m.Name, "connect", err)
 					_ = pg.UpdateMCPHealth(m.ID, false, "connect: "+err.Error())
@@ -193,9 +201,13 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		if hostTools != nil {
 			ht, deferredBinds := hostTools()
 			extra = append(extra, ht...)
+			noSandbox := agent.SandboxContextMissing(ctx)
 			for name, boundAgents := range deferredBinds {
 				if !contains(boundAgents, a.Key) {
 					continue // only defer names this agent is actually bound to
+				}
+				if noSandbox {
+					continue // ToolResolve withholds custom tools without a task sandbox
 				}
 				allNames = append(allNames, name)       // schema withheld from the prompt
 				globalNames = append(globalNames, name) // advertised in the deferred block
@@ -315,6 +327,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			byKey[t.Key] = t
 		}
 		runInfo := agent.RunInfoFrom(ctx)
+		noSandbox := agent.SandboxContextMissing(ctx)
 		resolve := func(t actool.CoreTool, row *db.Tool) actool.CoreTool {
 			var schema map[string]any
 			if len(row.Schema) > 0 {
@@ -332,6 +345,9 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			}
 			if !row.Enabled || !contains(row.Agents, agentKey) {
 				continue // disabled globally or not bound to this agent → drop
+			}
+			if noSandbox && (row.Kind == "command" || row.Kind == "script" || row.Kind == "http") {
+				continue // custom tools run in, or under the egress policy of, a task sandbox
 			}
 			out = append(out, resolve(t, row))
 		}

@@ -1088,6 +1088,18 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		writeErr(w, 401, "Incorrect username or password")
 		return
 	}
+	// The version is read before the hash. A password change that commits
+	// after the hash read also applies a new version, so a login that
+	// matched the old password gets a token at the old version, which is
+	// rejected, and never one at the new version.
+	if s.pwdState.Load() == pwdUnreadable {
+		s.loadPasswordVersion()
+	}
+	if s.pwdState.Load() == pwdUnreadable {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	}
+	version := s.pwdVersion.Load()
 	hash, ok, err := getSetting(s.passwordHashKey())
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
@@ -1102,14 +1114,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request, getSetting func(s
 		return
 	}
 	s.loginLimit.reset(ip)
-	if s.pwdState.Load() == pwdUnreadable {
-		s.loadPasswordVersion()
-	}
-	if s.pwdState.Load() == pwdUnreadable {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return
-	}
-	tok, err := s.issueSession(r, s.pwdVersion.Load())
+	tok, err := s.issueSession(r, version)
 	if err != nil {
 		issueSessionFailed(w, err)
 		return

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 )
 
 type mcpContainer struct {
@@ -16,12 +17,20 @@ type mcpContainer struct {
 	gate            chan struct{} // one in-flight call per stateful MCP session
 }
 
-func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) (MCPResponse, error) {
-	var out MCPResponse
+func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) (out MCPResponse, err error) {
 	profile, ok := b.cfg.MCPProfiles[req.Server]
 	if !ok {
 		return out, fmt.Errorf("%w: stdio MCP %q has no administrator runtime profile", ErrBadRequest, req.Server)
 	}
+	// Bound setup and queueing as well as execution. A queued timeout must not
+	// reset the session currently owned by another request.
+	ctx, cancel := context.WithTimeout(ctx, time.Duration(req.TimeoutMS)*time.Millisecond)
+	defer cancel()
+	defer func() {
+		if err != nil && ctx.Err() != nil {
+			err = errors.Join(ctx.Err(), err)
+		}
+	}()
 	// Capture the lifecycle before setup. A pause between ensureTask and
 	// session registration must also invalidate this call.
 	b.mu.Lock()
@@ -69,7 +78,9 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 		Workdir: "/workspace", TimeoutMS: req.TimeoutMS + 10000,
 	}, cleanup)
 	if err != nil {
-		return out, err
+		cleanupErr := cleanup(ctx)
+		out.Reset = cleanupErr == nil
+		return out, errors.Join(err, cleanupErr)
 	}
 	if res.ExitCode != 0 || res.TimedOut || res.Truncated || len(res.Stdout) > MCPMaxBytes || json.Unmarshal([]byte(res.Stdout), &out) != nil {
 		out = MCPResponse{Error: fmt.Sprintf("MCP session failed (exit=%d, timeout=%v, truncated=%v); session was reset", res.ExitCode, res.TimedOut, res.Truncated), Reset: true}
@@ -82,6 +93,23 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 	return out, nil
 }
 
+// mcpContainerEnv is the environment of a task's MCP container. The egress
+// proxy is exported as HTTP(S)_PROXY only: ALL_PROXY is curl's spelling of a
+// SOCKS5 default (socks5h), and a client that reads it for every scheme breaks
+// on it. Chromium takes all_proxy in preference to HTTP_PROXY and cannot parse
+// the `socks5h` scheme, so every navigation in the shared browser failed with
+// net::ERR_EMPTY_RESPONSE. An MCP server that needs SOCKS sets it in its
+// administrator profile.
+func mcpContainerEnv(proxy string) []string {
+	env := []string{
+		"HOME=/home/exec", "LANG=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"PYTHONPYCACHEPREFIX=" + WorkerPycachePrefix, "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1",
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		env = append(env, key+"=http://"+proxy+":3128")
+	}
+	return append(env, "NO_PROXY=localhost,127.0.0.1", "no_proxy=localhost,127.0.0.1")
+}
 func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name string, m *mcpContainer, p MCPProfile, epoch uint64) (string, error) {
 	tc.cleanupMu.Lock()
 	defer tc.cleanupMu.Unlock()
@@ -105,14 +133,10 @@ func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name 
 		}
 		m.id = ""
 	}
-	proxy := "artex-egress-" + tc.taskID
-	env := []string{"HOME=/home/exec", "LANG=C.UTF-8", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
-	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
-		env = append(env, key+"=http://"+proxy+":3128")
-	}
-	env = append(env, "ALL_PROXY=socks5h://"+proxy+":1080", "all_proxy=socks5h://"+proxy+":1080", "NO_PROXY=localhost,127.0.0.1", "no_proxy=localhost,127.0.0.1")
+	proxy := ProxyName(tc.taskID)
+	env := mcpContainerEnv(proxy)
 	// The bridge applies only the administrator's explicit process environment.
-	containerName := "artex-mcp-" + tc.taskID + "-" + name
+	containerName := mcpContainerName(tc.taskID, name)
 	id, err := b.createContainer(ctx, containerName, map[string]any{
 		"Image": p.Image, "User": "10001:10001", "WorkingDir": "/workspace", "Env": env,
 		"Entrypoint": []string{MCPBridge}, "Cmd": append([]string{"--serve", name}, mcpPayloadArgs(config)...),
@@ -122,7 +146,7 @@ func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name 
 			"ReadonlyRootfs": true, "CapDrop": []string{"ALL"}, "SecurityOpt": []string{"no-new-privileges:true"},
 			"PidsLimit": int64(256), "Memory": p.MemoryMiB << 20, "MemorySwap": p.MemoryMiB << 20, "NanoCpus": int64(2_000_000_000),
 			"NetworkMode": tc.netName, "Binds": []string{b.hostTaskDir(ctx, tc.taskID) + ":/workspace:rw"},
-			"Tmpfs": map[string]string{"/tmp": "rw,noexec,nosuid,size=128m", "/home/exec": "rw,nosuid,size=128m,uid=10001,gid=10001,mode=0700"},
+			"Tmpfs": map[string]string{"/tmp": "rw,noexec,nosuid,size=128m", "/home/exec": "rw,noexec,nosuid,size=128m,uid=10001,gid=10001,mode=0700"},
 		},
 	})
 	if err != nil {
@@ -189,4 +213,10 @@ func (b *DockerBackend) removeMCPs(ctx context.Context, tc *taskContainers) erro
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func mcpContainerName(taskID, name string) string {
+	raw, _ := json.Marshal([]string{taskID, name})
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("artex-mcp-%x", sum[:16])
 }

@@ -15,9 +15,7 @@ Approved scope is refreshed before subsequent sandbox commands and panel dials.
 Revocation affects subsequent operations, not an already-open connection. Pause
 the task for immediate revocation. A failed refresh prevents execution.
 
-A matching host/IP block rule returns `denied` when the task target gate is
-active. This declaration does not resolve DNS or examine URL paths: `in_scope`
-is not a promise that a later connection will pass all runtime checks.
-Existing target gates, script extraction, proxy protocols, and block enforcement
-are unchanged. Runtime deny enforcement is tracked separately in PR #821;
-removing script target extraction is a separate subsystem change from #815.
+A matching host/IP block rule or common runner hard deny returns `denied`, even
+when the task target gate is disabled. This declaration does not resolve DNS or
+inspect runner-specific network ranges or URL paths: `in_scope` is not a promise
+that a later connection will pass all runtime checks.

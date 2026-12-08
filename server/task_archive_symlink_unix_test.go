@@ -151,6 +151,33 @@ func TestTaskArchivePackageDirSwappedForDotDotSymlink(t *testing.T) {
 	packSwapped(t, payload, archiveOutsideSecret)
 }
 
+// A directory swapped for a symlink after its parent was listed but before the walk
+// descends into it (outside and ../ targets): listing its children must not leave the
+// payload either. The same-file check cannot catch this case, because the children
+// would be listed and opened through the same link.
+func TestTaskArchivePackageDirSwappedBeforeDescent(t *testing.T) {
+	for name, link := range map[string]string{"outside": "", "dotdot": "../../keys"} {
+		t.Run(name, func(t *testing.T) {
+			payload, outside := archiveSymlinkFixture(t)
+			if err := os.WriteFile(filepath.Join(payload, "main", "a_first"), []byte("earlier file"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			target := link
+			if target == "" {
+				target = outside
+			}
+			dir := filepath.Join(payload, "main", "zzz")
+			swapBeforeOpen(t, "main/a_first", func() error {
+				if err := os.Rename(dir, dir+".original"); err != nil {
+					return err
+				}
+				return os.Symlink(target, dir)
+			})
+			packSwapped(t, payload, archiveOutsideSecret)
+		})
+	}
+}
+
 // A directory swapped for a symlink that stays inside the payload: the file opened
 // is not the one the walk listed, so it is refused rather than packed under the
 // listed name.

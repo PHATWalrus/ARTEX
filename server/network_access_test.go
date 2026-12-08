@@ -42,7 +42,7 @@ func TestNetworkAccessOperatorApprovalAndRevocation(t *testing.T) {
 	}
 	call := func(want string) {
 		t.Helper()
-		res, err := tool.Call(ctx, json.RawMessage(`{"host":"127.0.0.1","reason":"owned fixture"}`), nil)
+		res, err := tool.Call(ctx, json.RawMessage(`{"host":"198.51.100.7","reason":"owned fixture"}`), nil)
 		if err != nil || res.IsError || !strings.Contains(res.Flatten(), `"status":"`+want+`"`) {
 			t.Fatalf("%v %s", err, res.Flatten())
 		}
@@ -55,11 +55,11 @@ func TestNetworkAccessOperatorApprovalAndRevocation(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].ApprovedByOperator {
 		t.Fatalf("request grants/duplicates: %+v %v", rows, err)
 	}
-	if _, err := panelPolicy.ResolveAndCheck(ctx, "127.0.0.1"); err == nil {
+	if _, err := panelPolicy.ResolveAndCheck(ctx, "198.51.100.7"); err == nil {
 		t.Fatalf("unapproved dial: %v", err)
 	}
 	// Exercise the same operator-only API used by the overview approval button.
-	r := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID+"/scope", strings.NewReader(`{"kind":"ip","value":"127.0.0.1","reason":"operator approval"}`))
+	r := httptest.NewRequest(http.MethodPost, "/api/tasks/"+task.ID+"/scope", strings.NewReader(`{"kind":"ip","value":"198.51.100.7","reason":"operator approval"}`))
 	r.SetPathValue("id", task.ID)
 	w := httptest.NewRecorder()
 	f.s.taskScopeAdd(w, r)
@@ -67,10 +67,10 @@ func TestNetworkAccessOperatorApprovalAndRevocation(t *testing.T) {
 		t.Fatalf("approval API: %d %s", w.Code, w.Body)
 	}
 	call("in_scope")
-	if err := panelPolicy.CheckURL(t.Context(), "http://127.0.0.1/fixture"); err != nil {
+	if err := panelPolicy.CheckURL(t.Context(), "http://198.51.100.7/fixture"); err != nil {
 		t.Fatal("stale URL precheck after approval", err)
 	}
-	if _, err := panelPolicy.ResolveAndCheck(ctx, "127.0.0.1"); err != nil {
+	if _, err := panelPolicy.ResolveAndCheck(ctx, "198.51.100.7"); err != nil {
 		t.Fatal("stale panel policy", err)
 	}
 	if _, err := agent.ExecInSandbox(ctx, []string{"true"}, "", 1000, nil); err != nil {
@@ -92,10 +92,10 @@ func TestNetworkAccessOperatorApprovalAndRevocation(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("revoke API: %d %s", w.Code, w.Body)
 	}
-	if _, err := panelPolicy.ResolveAndCheck(ctx, "127.0.0.1"); err == nil {
+	if _, err := panelPolicy.ResolveAndCheck(ctx, "198.51.100.7"); err == nil {
 		t.Fatalf("revoked dial: %v", err)
 	}
-	if err := panelPolicy.CheckURL(t.Context(), "http://127.0.0.1/fixture"); err == nil {
+	if err := panelPolicy.CheckURL(t.Context(), "http://198.51.100.7/fixture"); err == nil {
 		t.Fatal("stale URL precheck after revocation", err)
 	}
 	if _, err := agent.ExecInSandbox(ctx, []string{"true"}, "", 1000, nil); err != nil {
@@ -109,14 +109,18 @@ func TestNetworkAccessOperatorApprovalAndRevocation(t *testing.T) {
 	if _, err := f.pg.Exec(`UPDATE tasks SET target_gate=true WHERE id=$1`, tid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.as.AddOperatorScope(tid, "ip", "127.0.0.1", "operator"); err != nil {
+	if _, err := f.as.AddOperatorScope(tid, "ip", "198.51.100.7", "operator"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.as.CreateTaskInterceptRule(tid, "block", "exact_ip", "127.0.0.1", "fixture", true); err != nil {
+	if _, err := f.as.CreateTaskInterceptRule(tid, "block", "exact_ip", "198.51.100.7", "fixture", true); err != nil {
 		t.Fatal(err)
 	}
 	call("denied")
-
+	// Declarations still respect explicit blocks when runtime target gating is off.
+	if _, err := f.pg.Exec(`UPDATE tasks SET target_gate=false WHERE id=$1`, tid); err != nil {
+		t.Fatal(err)
+	}
+	call("denied")
 }
 
 func TestNetworkScopeReadFailureNeverExecutesWithStaleGrant(t *testing.T) {

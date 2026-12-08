@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -48,12 +49,22 @@ func SandboxRequired() bool {
 	return ex != nil && ex.Mode == sandbox.ModeRequired
 }
 
+// SandboxContextMissing reports a required-mode run with no task sandbox to execute in, such as a standalone chat (#805).
+func SandboxContextMissing(ctx context.Context) bool {
+	_, ok := SandboxRunInfoFromContext(ctx)
+	return SandboxRequired() && !ok
+}
+
 // SandboxRunInfo carries per-task sandbox metadata on context.Context.
 type SandboxRunInfo struct {
 	TaskID       string
 	TaskDir      string // panel host path for /app/data/tasks/<id>
 	ScopeDomains []string
 	ScopeCIDRs   []string
+	// ResolveScope, when non-nil, refreshes ScopeDomains and ScopeCIDRs on each
+	// sandbox execution or policy check so operator scope approvals and
+	// revocations apply immediately inside an already-running intent or round.
+	ResolveScope func() (domains, cidrs []string)
 	// RefreshScope reads approved scope before subsequent commands and dials.
 	RefreshScope func(context.Context) ([]string, []string, error)
 	// NetworkAccessRules only checks declarations. Existing target gates still enforce block rules.
@@ -64,6 +75,9 @@ type sandboxCtxKey struct{}
 
 // WithSandboxRunInfo attaches per-task sandbox metadata to ctx.
 func WithSandboxRunInfo(ctx context.Context, info SandboxRunInfo) context.Context {
+	if SandboxRequired() && info.TaskID != "" {
+		ctx = intercept.WithRuntimeEgress(ctx)
+	}
 	return context.WithValue(ctx, sandboxCtxKey{}, info)
 }
 
@@ -79,6 +93,8 @@ func CurrentSandboxRunInfo(ctx context.Context) (SandboxRunInfo, error) {
 		if err != nil {
 			return SandboxRunInfo{}, fmt.Errorf("NETWORK_POLICY_UNAVAILABLE: cannot read task scope: %w", err)
 		}
+	} else if info.ResolveScope != nil {
+		info.ScopeDomains, info.ScopeCIDRs = info.ResolveScope()
 	}
 	return info, nil
 }
@@ -90,6 +106,14 @@ func SandboxRunInfoFromContext(ctx context.Context) (SandboxRunInfo, bool) {
 	}
 	v, ok := ctx.Value(sandboxCtxKey{}).(SandboxRunInfo)
 	return v, ok && v.TaskID != ""
+}
+
+// ResolveSandboxRunInfo retrieves per-task sandbox metadata from ctx and, when
+// either scope callback is set, refreshes ScopeDomains and ScopeCIDRs.
+// RefreshScope takes precedence and a read error never returns stale grants.
+func ResolveSandboxRunInfo(ctx context.Context) (SandboxRunInfo, bool) {
+	info, err := CurrentSandboxRunInfo(ctx)
+	return info, err == nil
 }
 
 // containerWorkdir maps a panel WorkingDir under TaskDir onto /workspace inside the worker.
@@ -230,7 +254,7 @@ func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 	if err != nil {
 		pol, _ = sandbox.NewEgressPolicy(info.TaskID, nil, nil, nil)
 	}
-	if info.RefreshScope != nil {
+	if info.RefreshScope != nil || info.ResolveScope != nil {
 		pol.Reload = func(ctx context.Context) (*sandbox.EgressPolicy, error) {
 			fresh, err := CurrentSandboxRunInfo(context.WithValue(ctx, sandboxCtxKey{}, info))
 			if err != nil {
@@ -260,21 +284,32 @@ func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 // that actually carries the proxy: a WebFetch (or another panel tool) not
 // configured with the recording proxy still refuses a direct dial to it.
 func sandboxScopeDialContext(policy *sandbox.EgressPolicy, exemptAddr string, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return sandboxScopeDialContextExempt("WebFetch", policy, exemptAddr, baseDial)
+	return sandboxScopeDialContextDynamicExempt("WebFetch", func(context.Context) *sandbox.EgressPolicy { return policy }, exemptAddr, baseDial)
 }
 
 // SandboxScopeDialContext is the sandbox dialer for a panel tool that connects
 // out from the panel process; label names the tool in a refusal. It has no
 // recording-proxy exemption: only WebFetch is configured with that proxy.
 func SandboxScopeDialContext(label string, policy *sandbox.EgressPolicy, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return sandboxScopeDialContextExempt(label, policy, "", baseDial)
+	return sandboxScopeDialContextDynamic(label, func(context.Context) *sandbox.EgressPolicy { return policy }, baseDial)
 }
 
-// sandboxScopeDialContextExempt is the shared implementation of the sandbox
-// dialer; exemptAddr is empty unless the caller's transport carries the
-// recording proxy.
-func sandboxScopeDialContextExempt(label string, policy *sandbox.EgressPolicy, exemptAddr string, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func sandboxScopeDialContextDynamic(label string, policyFn func(context.Context) *sandbox.EgressPolicy, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return sandboxScopeDialContextDynamicExempt(label, policyFn, "", baseDial)
+}
+
+// sandboxScopeDialContextDynamicExempt is the shared implementation of the
+// dynamic sandbox dialer; exemptAddr is empty unless the caller's transport
+// carries the panel's recording proxy.
+func sandboxScopeDialContextDynamicExempt(label string, policyFn func(context.Context) *sandbox.EgressPolicy, exemptAddr string, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var policy *sandbox.EgressPolicy
+		if policyFn != nil {
+			policy = policyFn(ctx)
+		}
+		if policy == nil {
+			return nil, fmt.Errorf("sandbox %s blocked: missing task egress policy", label)
+		}
 		host, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox %s blocked invalid target %q: %w", label, addr, err)
@@ -300,6 +335,13 @@ func sandboxScopeDialContextExempt(label string, policy *sandbox.EgressPolicy, e
 			return nil, fmt.Errorf("sandbox %s blocked: %w", label, err)
 		}
 		pinnedAddr := net.JoinHostPort(pinnedIP.String(), strconv.Itoa(port))
+		// Record the real hostname this already-validated address stands for,
+		// so a target-identity gate further down the dial (intercept.PinnedDialer)
+		// checks and pins the connection on the hostname an operator actually
+		// approves, instead of only ever seeing the resolved address. This adds
+		// no second resolution and does not change what address is dialed: the
+		// policy-checked pinnedAddr below is unchanged from before.
+		ctx = intercept.WithSandboxIdentity(ctx, host, pinnedIP)
 		if baseDial != nil {
 			return baseDial(ctx, network, pinnedAddr)
 		}
@@ -313,7 +355,18 @@ func sandboxScopeDialContextExempt(label string, policy *sandbox.EgressPolicy, e
 // dialer only sees the proxy, so this is where each hop is checked. A nil
 // policy refuses every hop.
 func sandboxRedirectCheck(policy *sandbox.EgressPolicy, check func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	if policy == nil {
+		return sandboxRedirectCheckDynamic(nil, check)
+	}
+	return sandboxRedirectCheckDynamic(func(context.Context) *sandbox.EgressPolicy { return policy }, check)
+}
+
+func sandboxRedirectCheckDynamic(policyFn func(context.Context) *sandbox.EgressPolicy, check func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
 	return func(req *http.Request, via []*http.Request) error {
+		var policy *sandbox.EgressPolicy
+		if policyFn != nil {
+			policy = policyFn(req.Context())
+		}
 		if policy == nil {
 			return errors.New("sandbox WebFetch blocked redirect: missing task egress policy")
 		}
@@ -328,7 +381,8 @@ func sandboxRedirectCheck(policy *sandbox.EgressPolicy, check func(*http.Request
 // sandbox.EgressPolicy before Norma issues any HTTP request.
 type sandboxScopeWebFetchTool struct {
 	actool.CoreTool
-	policy *sandbox.EgressPolicy
+	policy   *sandbox.EgressPolicy
+	policyFn func(context.Context) *sandbox.EgressPolicy
 }
 
 func (t *sandboxScopeWebFetchTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
@@ -339,10 +393,14 @@ func (t *sandboxScopeWebFetchTool) Call(ctx context.Context, input json.RawMessa
 		if err := json.Unmarshal(input, &in); err != nil {
 			return actool.Errorf(fmt.Sprintf("Error: invalid WebFetch arguments: %v", err)), nil
 		}
-		if t.policy == nil {
+		pol := t.policy
+		if t.policyFn != nil {
+			pol = t.policyFn(ctx)
+		}
+		if pol == nil {
 			return actool.Errorf("Error: sandbox WebFetch blocked: missing task egress policy"), nil
 		}
-		if err := t.policy.CheckURL(ctx, in.URL); err != nil {
+		if err := pol.CheckURL(ctx, in.URL); err != nil {
 			return actool.Errorf(fmt.Sprintf("Error: sandbox WebFetch blocked: %v", err)), nil
 		}
 	}

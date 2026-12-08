@@ -106,7 +106,6 @@ type StatefulTargetGuard struct {
 	leases    map[string]mutationLease // taskID+"\x00"+host -> lease entry
 	baselines map[string]bool          // taskID+"\x00"+host -> true once read-only GET completed
 	now       func() time.Time
-	ttl       time.Duration
 }
 
 func NewStatefulTargetGuard() *StatefulTargetGuard {
@@ -127,16 +126,6 @@ func (g *StatefulTargetGuard) SetClock(fn func() time.Time) {
 	g.mu.Unlock()
 }
 
-// SetTTL overrides the lease heartbeat TTL on this guard instance (0 = read env).
-func (g *StatefulTargetGuard) SetTTL(d time.Duration) {
-	if g == nil {
-		return
-	}
-	g.mu.Lock()
-	g.ttl = d
-	g.mu.Unlock()
-}
-
 func (g *StatefulTargetGuard) clockNow() time.Time {
 	if g.now != nil {
 		return g.now().UTC()
@@ -145,9 +134,6 @@ func (g *StatefulTargetGuard) clockNow() time.Time {
 }
 
 func (g *StatefulTargetGuard) effectiveTTL() time.Duration {
-	if g != nil && g.ttl > 0 {
-		return g.ttl
-	}
 	return StatefulLeaseTTL()
 }
 
@@ -478,7 +464,13 @@ func (g *StatefulTargetGuard) ReleaseIntent(taskID string, intentID int64) {
 var (
 	// Flags are case-sensitive: curl -x is the proxy, -f fails on HTTP errors
 	// and -D dumps headers; none of them sends a body. --method is wget's.
-	mutatingMethodFlagRe = regexp.MustCompile(`(?:^|\s)(?:-X|--request|--method)\s*=*\s*\\?["']?(?i:POST|PUT|PATCH|DELETE)\b`)
+	// -X is also matched at the end of a short-option cluster, since curl parses
+	// -sSX POST as -s -S -X POST (and -fsSLX DELETE, -sSXPATCH likewise). The
+	// letters before the X are the no-argument short-option class the DELETE
+	// deny rule uses (db.go curlDeletePattern), so a value-taking option cannot
+	// sit mid-cluster: -oX POST is the output file, not a method, and lowercase
+	// -x stays the proxy.
+	mutatingMethodFlagRe = regexp.MustCompile(`(?:^|\s)(?:(?-i:-[0-46BGIJLMNORSVZafgijklnpqsv#]*X)|--request|--method)\s*=*\s*\\?["']?(?i:POST|PUT|PATCH|DELETE)\b`)
 	// A short flag takes its value attached or separate (-d@body.json, -d'{}').
 	// --json, curl -T/--upload-file and wget's --post-data/--post-file send a
 	// body too.

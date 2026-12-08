@@ -1774,6 +1774,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
           kind: rule.kind === "domain" ? "root_domain" : rule.kind,
           source: "manual",
           reason: "manually added by the user on the test assets page",
+          approved_by_operator: true,
         };
         if (rule.kind === "domain") scope.domain = normalized;
         else if (rule.kind === "ip") scope.net = `${normalized}/${normalized.includes(":") ? 128 : 32}`;

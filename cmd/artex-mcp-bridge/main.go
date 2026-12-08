@@ -128,8 +128,13 @@ func serve(name, encoded string) error {
 	if err := os.Chmod(socket, 0600); err != nil {
 		return err
 	}
+	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: bridgeHandler(name, descriptors, lookup, func(ctx context.Context) error { _, err := client.Tools(ctx); return err })}
+	return srv.Serve(ln)
+}
+
+func bridgeHandler(name string, descriptors []sandbox.MCPTool, lookup map[string]actool.CoreTool, probe func(context.Context) error) http.Handler {
 	gate := make(chan struct{}, 1)
-	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/rpc" {
 			http.NotFound(w, r)
 			return
@@ -163,7 +168,7 @@ func serve(name, encoded string) error {
 			// before deciding whether to reset; ordinary MCP isError results must
 			// not discard an otherwise healthy stateful analysis session.
 			if err == nil && result.IsError && callCtx.Err() == nil {
-				_, err = client.Tools(callCtx)
+				err = probe(callCtx)
 			}
 			if err != nil {
 				out.Error = "MCP connection or call failed; session was reset"
@@ -184,6 +189,5 @@ func serve(name, encoded string) error {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(b)
-	})}
-	return srv.Serve(ln)
+	})
 }

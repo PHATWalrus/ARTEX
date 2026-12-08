@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"golang.org/x/crypto/bcrypt"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -316,6 +317,40 @@ func TestPasswordChangeRevokesSessions(t *testing.T) {
 	}
 }
 
+// A password change applied between a login's hash read and its token does
+// not give that login a token valid after the change: the version is read
+// before the hash.
+func TestLoginRacingPasswordChangeGetsOldVersion(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte("correct-horse-1"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{jwtKey: []byte("0123456789abcdef0123456789abcdef"), loginLimit: newLoginLimiter(time.Now), sessions: newMemSessions()}
+	s.applyPasswordVersion(1)
+	getSetting := func(string) (string, bool, error) {
+		// The change commits and is applied right after this read.
+		defer func() {
+			s.applyPasswordVersion(2)
+			s.sessCache.revokedAll()
+		}()
+		return string(hash), true, nil
+	}
+	w := httptest.NewRecorder()
+	s.login(w, httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"ARTEX","password":"correct-horse-1"}`)), getSetting)
+	if w.Code != 200 {
+		t.Fatalf("login status=%d body=%s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || out.Token == "" {
+		t.Fatalf("login token: %v body=%s", err, w.Body.String())
+	}
+	if s.sessionOK(out.Token) {
+		t.Fatal("a login that matched the old password got a token valid after the change")
+	}
+}
+
 // A failed session lookup never accepts the token: requireAuth answers 503
 // and sessionOK is false.
 func TestSessionStoreErrorFailsClosed(t *testing.T) {
@@ -532,13 +567,19 @@ func TestSessionUserAgent(t *testing.T) {
 // iat.
 func TestLegacyTokenShape(t *testing.T) {
 	s := &Server{jwtKey: []byte("0123456789abcdef0123456789abcdef"), sessions: newMemSessions()}
+	// Process start an hour ago, so a token can be issued after it and
+	// still before now.
+	prevStart := legacyIssuedBefore
+	legacyIssuedBefore = time.Now().Add(-time.Hour)
+	t.Cleanup(func() { legacyIssuedBefore = prevStart })
 	before := legacyIssuedBefore.Add(-time.Minute)
+	after := legacyIssuedBefore.Add(30 * time.Minute)
 	cases := map[string]struct {
 		iat, exp *jwt.NumericDate
 		ok       bool
 	}{
 		"as issued":            {jwt.NewNumericDate(before), jwt.NewNumericDate(before.Add(jwtTTL)), true},
-		"issued after start":   {jwt.NewNumericDate(time.Now().Add(time.Minute)), jwt.NewNumericDate(time.Now().Add(time.Hour)), false},
+		"issued after start":   {jwt.NewNumericDate(after), jwt.NewNumericDate(after.Add(time.Hour)), false},
 		"no iat":               {nil, jwt.NewNumericDate(time.Now().Add(time.Hour)), false},
 		"no exp":               {jwt.NewNumericDate(before), nil, false},
 		"lifetime over jwtTTL": {jwt.NewNumericDate(before), jwt.NewNumericDate(before.Add(jwtTTL + time.Hour)), false},
@@ -566,7 +607,7 @@ func TestLegacyTokenShape(t *testing.T) {
 }
 
 // The first-time setup answers with a session token backed by a row, and
-// revokes sessions left from an earlier password: the version restarts at 1.
+// revokes sessions left from an earlier password.
 func TestInitCreatesSessionAndRevokesOldOnes(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {

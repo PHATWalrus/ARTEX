@@ -15,7 +15,8 @@ Build on the Docker engine used by the runner:
 docker build -f Dockerfile.mcp-rea --target rea -t artex-mcp-rea:local .
 ```
 
-This installs REA 6.8.0, Node, a full JDK 21 and the checksum-verified JADX MCP
+This installs the lockfile-pinned REA 6.8.0 dependency tree with lifecycle scripts
+disabled, Node, a full JDK 21 and the checksum-verified JADX MCP
 JAR at build time. It includes static APK/JADX analysis; Android emulators,
 ADB devices, Ghidra and other optional REA providers are not provisioned by this
 example. No package installation or registry access is needed to start it.
@@ -78,7 +79,15 @@ Both Bash and MCP see the same task directory at `/workspace`. Use relative
 paths or `/workspace/input.apk`, as advertised by the task prompt. MCP arguments
 are passed through unchanged. Other tasks, the panel's keys and the
 Docker socket are not mounted. Scratch `/tmp` and `/home/exec` are bounded
-tmpfs; the REA example keeps larger caches in its task workspace.
+tmpfs with `noexec`; the REA example keeps larger caches in its task workspace.
+
+Bridge arguments contain base64-encoded profile configuration and call inputs.
+Base64 is transport encoding, not encryption: processes in the same MCP container
+and trusted host/Docker administrators can read them. This is within the trust
+boundary: the configured MCP server already receives those values, and other
+tasks and Bash use separate PID namespaces. The current profile environment rejects credential-style names (`*_KEY`,
+`*_TOKEN`, `*_PASSWORD`, `*_SECRET`) as well as panel/runner credentials.
+Do not use this profile mechanism to supply server secrets.
 
 MCP containers join only the task's internal network and inherit its scoped
 egress proxy. Network clients must honor the HTTP(S)/SOCKS proxy environment;

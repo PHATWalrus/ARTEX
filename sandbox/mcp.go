@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
+	"unicode"
 )
 
 const MCPBridge = "/usr/local/bin/artex-mcp-bridge"
@@ -55,6 +57,11 @@ func LoadMCPProfiles(path string) (map[string]MCPProfile, error) {
 	for name, p := range profiles {
 		if !mcpNameRE.MatchString(name) || p.Image == "" || !filepath.IsAbs(p.Command) || p.MemoryMiB < 128 || p.MemoryMiB > 32768 {
 			return nil, fmt.Errorf("invalid MCP profile: require name, image, absolute command and memory_mib (128..32768)")
+		}
+		for _, value := range append([]string{p.Image, p.Command}, p.Args...) {
+			if strings.ContainsFunc(value, func(r rune) bool { return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) }) {
+				return nil, errors.New("MCP profile contains control characters")
+			}
 		}
 		if err := ValidateEnv(p.Env); err != nil {
 			return nil, fmt.Errorf("MCP profile %s: %w", name, err)
@@ -121,6 +128,13 @@ func (rs *RunnerServer) handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := b.MCP(r.Context(), taskID, req)
+	// A request deadline is not a runner outage. Preserve any session reset,
+	// but do not turn an ordinary timeout into the transport's unavailable error.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		out.Error = "MCP request canceled or timed out"
+		writeRunnerJSON(w, 200, out)
+		return
+	}
 	if err != nil {
 		rs.writeBackendErr(w, err)
 		return

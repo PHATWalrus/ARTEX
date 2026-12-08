@@ -26,13 +26,14 @@ WORKDIR /workspace
 FROM runtime AS rea
 USER root
 COPY --from=java /opt/java/openjdk /opt/java/openjdk
-# REA's pinned JADX dependency; downloads happen only while building.
-RUN npm install -g --no-audit --no-fund rea-agents@6.8.0 \
-    && mkdir -p /opt/rea \
+WORKDIR /opt/rea
+COPY sandbox/rea/package.json sandbox/rea/package-lock.json ./
+# npm ci verifies the entire locked dependency graph; no lifecycle scripts run.
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
     && curl -fL --retry 3 https://github.com/1013503897/jadx-headless-mcp/releases/download/v0.7.1/jadx-headless-mcp-0.7.1-all.jar -o /opt/rea/jadx.jar \
     && echo '6e5eacf500b64292bfb73c49797c1958f6ee44646e43e868039ae7feb573ff75  /opt/rea/jadx.jar' | sha256sum -c - \
     && npm cache clean --force
-RUN printf '%s\n' '#!/bin/sh' 'set -eu' 'mkdir -p /workspace/.rea-cache /workspace/.rea-tmp' 'exec /usr/local/bin/rea "$@"' > /usr/local/bin/rea-task \
+RUN printf '%s\n' '#!/bin/sh' 'set -eu' 'mkdir -p /workspace/.rea-cache /workspace/.rea-tmp' 'exec /opt/rea/node_modules/.bin/rea "$@"' > /usr/local/bin/rea-task \
     && chmod 755 /usr/local/bin/rea-task \
     && apt-get update && apt-get install -y --no-install-recommends procps \
     && rm -rf /var/lib/apt/lists/*
@@ -43,5 +44,6 @@ ENV JAVA_HOME=/opt/java/openjdk \
     JAVA_TOOL_OPTIONS=-Djava.io.tmpdir=/workspace/.rea-tmp \
     TMPDIR=/workspace/.rea-tmp \
     XDG_CACHE_HOME=/workspace/.rea-cache
+WORKDIR /workspace
 USER 10001:10001
 CMD ["/usr/local/bin/rea-task", "mcp"]

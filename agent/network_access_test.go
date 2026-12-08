@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -95,6 +97,14 @@ func TestNetworkAccessRejectsForgedIdentityAndBroadInputs(t *testing.T) {
 	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "7", NetworkAccessRules: func(context.Context) ([]db.AssetInterceptRule, error) { return nil, nil }})
 	store := &networkScopeRecorder{}
 	for _, in := range []string{
+		fmt.Sprintf(`{"host":%q,"reason":"task"}`, strings.Repeat("a.", 127)+"a"),
+		`{"host":".blocked.invalid","reason":"task"}`,
+		`{"host":"evil.com?x=1","reason":"task"}`,
+		`{"host":"evil.com#frag","reason":"task"}`,
+		`{"host":"foo bar","reason":"task"}`,
+		`{"host":"a..b.com","reason":"task"}`,
+		`{"host":"foo:bar:baz","reason":"task"}`,
+		`{"host":"example.com\n","reason":"task"}`,
 		`{"host":"example.invalid","reason":"task","task_id":8}`,
 		`{"host":"example.invalid","reason":"task","approved":true}`,
 		`{"host":"https://example.invalid/a","reason":"task"}`,
@@ -138,5 +148,132 @@ func TestNetworkAccessUnavailablePolicyDoesNotRequest(t *testing.T) {
 	res, _ := declareNetworkAccess(t.Context(), 7, store, input)
 	if !res.IsError || len(store.rows) != 0 {
 		t.Fatal("unavailable policy created request", res.Flatten())
+	}
+}
+
+func TestNetworkScopeRefreshRebuildsDomainPolicy(t *testing.T) {
+	domain := "old.example"
+	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "7", ScopeDomains: []string{domain}, RefreshScope: func(context.Context) ([]string, []string, error) {
+		return []string{domain}, nil, nil
+	}})
+	addresses := []netip.Addr{netip.MustParseAddr("2606:4700::1111"), netip.MustParseAddr("1.1.1.1")}
+	ctx = sandbox.WithResolver(ctx, func(context.Context, string) ([]netip.Addr, error) { return addresses, nil })
+	policy := SandboxEgressPolicy(ctx)
+	for _, current := range []string{"old.example", "new.example"} {
+		domain = current // Same-sized domain list must still invalidate the old cache.
+		host := "sub." + current
+		if ip, err := policy.ResolveAndCheck(ctx, host); err != nil || ip.String() != "1.1.1.1" {
+			t.Fatalf("refreshed dual-stack scope: %v, %v", ip, err)
+		}
+		if err := policy.CheckURL(ctx, "https://"+host); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := policy.ResolveAndCheck(ctx, "sub.old.example"); err == nil {
+		t.Fatal("dial retained revoked domain")
+	}
+	if err := policy.CheckURL(ctx, "https://sub.old.example"); err == nil {
+		t.Fatal("URL retained revoked domain")
+	}
+	addresses = addresses[:1]
+	if ip, err := policy.ResolveAndCheck(ctx, "new.example"); err != nil || ip != addresses[0] {
+		t.Fatalf("refreshed IPv6-only scope: %v, %v", ip, err)
+	}
+	addresses = append(addresses, netip.MustParseAddr("169.254.169.254"))
+	if err := policy.CheckURL(ctx, "https://new.example"); err == nil {
+		t.Fatal("refreshed URL allowed a metadata DNS answer")
+	}
+}
+
+// Upstream retests use ResolveScope; task contexts can carry both callbacks.
+// Neither path may lose refreshes or fall back after a checked refresh fails.
+func TestNetworkScopeRefreshKeepsUpstreamResolver(t *testing.T) {
+	for _, checked := range []bool{false, true} {
+		t.Run(fmt.Sprint(checked), func(t *testing.T) {
+			cidrs := []string{"198.51.100.7"}
+			var readErr error
+			info := SandboxRunInfo{TaskID: "7", ScopeCIDRs: []string{"198.51.100.8"}, ResolveScope: func() ([]string, []string) { return nil, cidrs }}
+			if checked {
+				info.RefreshScope = func(context.Context) ([]string, []string, error) { return nil, cidrs, readErr }
+			}
+			ctx := WithSandboxRunInfo(t.Context(), info)
+			policy := SandboxEgressPolicy(ctx)
+			for _, current := range []string{"198.51.100.7", "198.51.100.9"} {
+				cidrs = []string{current}
+				fresh, err := CurrentSandboxRunInfo(ctx)
+				if err != nil || len(fresh.ScopeCIDRs) != 1 || fresh.ScopeCIDRs[0] != current {
+					t.Fatalf("refresh: %+v %v", fresh, err)
+				}
+				if _, err := policy.ResolveAndCheck(ctx, current); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := policy.ResolveAndCheck(ctx, "198.51.100.8"); err == nil {
+					t.Fatal("used stale scope")
+				}
+			}
+			if checked {
+				readErr = errors.New("store unavailable")
+				if _, ok := ResolveSandboxRunInfo(ctx); ok {
+					t.Fatal("legacy wrapper hid refresh failure")
+				}
+				if _, err := policy.ResolveAndCheck(ctx, cidrs[0]); err == nil {
+					t.Fatal("fell back to unchecked resolver")
+				}
+			}
+		})
+	}
+}
+
+func TestNetworkScopeReloadForDNSAndHardDenies(t *testing.T) {
+	approved := []string{"old.example"}
+	var refreshErr error
+	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "7", ScopeDomains: approved, RefreshScope: func(context.Context) ([]string, []string, error) {
+		return approved, []string{"198.51.100.0/24"}, refreshErr
+	}})
+	policy := SandboxEgressPolicy(ctx)
+	if !policy.AllowsDomain("old.example") {
+		t.Fatal("initial approval missing")
+	}
+	approved = []string{"new.example"}
+	if policy.AllowsDomain("old.example") || !policy.AllowsDomain("new.example") {
+		t.Fatal("DNS authorization retained stale scope")
+	}
+	policy.Never = []netip.Prefix{netip.MustParsePrefix("198.51.100.1/32")}
+	resolved := 0
+	policy.Resolver = func(context.Context, string) ([]netip.Addr, error) {
+		resolved++
+		return []netip.Addr{netip.MustParseAddr("198.51.100.1")}, nil
+	}
+	if _, err := policy.ResolveAndCheck(ctx, "new.example"); err == nil || resolved != 1 {
+		t.Fatal("refresh dropped Resolver or Never")
+	}
+	refreshErr = errors.New("offline")
+	if policy.AllowsDomain("new.example") {
+		t.Fatal("failed refresh allowed DNS")
+	}
+}
+
+func TestNetworkAccessNeverDeniedAndIDN(t *testing.T) {
+	previous := CurrentSandboxExecutor()
+	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
+	t.Cleanup(func() { SetSandboxExecutor(previous) })
+	ctx := WithSandboxRunInfo(t.Context(), SandboxRunInfo{TaskID: "7", ScopeCIDRs: []string{"0.0.0.0/0", "::/0"}, NetworkAccessRules: func(context.Context) ([]db.AssetInterceptRule, error) { return nil, nil }})
+	store := &networkScopeRecorder{}
+	for _, host := range []string{"127.0.0.1", "169.254.169.254", "100.100.100.200", "168.63.129.16", "::1", "fd00:ec2::254", "fd20:ce::254", "::ffff:169.254.169.254", "64:ff9b::a9fe:a9fe"} {
+		in, _ := json.Marshal(map[string]string{"host": host, "reason": "task"})
+		result, err := declareNetworkAccess(ctx, 7, store, in)
+		if err != nil || result.IsError || !strings.Contains(result.Flatten(), `"status":"denied"`) {
+			t.Fatalf("%s: %v %s", host, err, result.Flatten())
+		}
+	}
+	if len(store.rows) != 0 {
+		t.Fatal("hard deny created an approval request")
+	}
+	for _, host := range []string{"bücher.invalid", "xn--bcher-kva.invalid"} {
+		in, _ := json.Marshal(map[string]string{"host": host, "reason": "task"})
+		result, err := declareNetworkAccess(ctx, 7, store, in)
+		if err != nil || result.IsError || !strings.Contains(result.Flatten(), `"host":"xn--bcher-kva.invalid"`) {
+			t.Fatalf("%s: %v %s", host, err, result.Flatten())
+		}
 	}
 }

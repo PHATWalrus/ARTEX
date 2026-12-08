@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -103,6 +104,71 @@ func TestMCPResetRemovesOnlyMCP(t *testing.T) {
 	}
 }
 
+func TestMCPQueuedTimeoutPreservesActiveSession(t *testing.T) {
+	f := &fakeDocker{execStream: mcpFrame(t, MCPResponse{Tools: []MCPTool{{Name: "fixture"}}})}
+	b := newFakeDockerBackend(t, f)
+	tc := seedMCP(t, b)
+	m := tc.mcps["fixture"]
+	m.gate = make(chan struct{}, 1)
+	m.gate <- struct{}{} // another request owns the session
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.MCP(ctx, "t1", MCPRequest{Server: "fixture", Method: "list", TimeoutMS: 100})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queue timeout: %v", err)
+		}
+	case <-time.After(time.Second):
+		cancel()
+		<-done
+		t.Fatal("queued request ignored timeout_ms")
+	}
+	if m.id != "mcp-1" || f.seen("DELETE /containers/") || f.seen("POST /containers/mcp-1/exec") {
+		t.Fatal("queued timeout disturbed the active session")
+	}
+	<-m.gate
+	if out, err := b.MCP(t.Context(), "t1", MCPRequest{Server: "fixture", Method: "list", TimeoutMS: 1000}); err != nil || len(out.Tools) != 1 || m.id != "mcp-1" {
+		t.Fatalf("session not reusable: %+v %v", out, err)
+	}
+}
+
+func TestMCPActiveTimeoutResetsOnlyMCP(t *testing.T) {
+	f := &fakeDocker{streamReady: make(chan struct{})}
+	b := newFakeDockerBackend(t, f)
+	tc := seedMCP(t, b)
+	out, err := b.MCP(t.Context(), "t1", MCPRequest{Server: "fixture", Method: "call", TimeoutMS: 100})
+	if !errors.Is(err, context.DeadlineExceeded) || !out.Reset || tc.mcps["fixture"].id != "" {
+		t.Fatalf("active timeout: %+v %v", out, err)
+	}
+	if !f.seen("DELETE /containers/mcp-1") || f.seen("DELETE /containers/worker-1") {
+		t.Fatal("active timeout cleaned the wrong container")
+	}
+}
+
+func TestMCPSetupTimeoutIsNotRunnerOutage(t *testing.T) {
+	b := newFakeDockerBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }))
+	seedMCP(t, b)
+	rs, _ := NewRunnerServer("token", "test", b)
+	r := httptest.NewRequest("POST", "/v1/tasks/t1/mcp", strings.NewReader(`{"server":"fixture","method":"list","timeout_ms":20}`))
+	r.Header.Set("Authorization", "Bearer token")
+	w := httptest.NewRecorder()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	rs.Handler().ServeHTTP(w, r.WithContext(ctx))
+	if ctx.Err() != nil {
+		t.Fatal("setup ignored timeout_ms")
+	}
+	var out MCPResponse
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &out) != nil || out.Error == "" || out.Reset {
+		t.Fatalf("setup timeout became runner outage/reset: HTTP %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestMCPPauseDeleteAndRetry(t *testing.T) {
 	for _, op := range []string{"kill", "delete"} {
 		t.Run(op, func(t *testing.T) {
@@ -159,7 +225,7 @@ func TestMCPLostCreateResponseRetainsOnlyOwnedContainer(t *testing.T) {
 				switch r.URL.Path {
 				case "/containers/create":
 					_, _ = w.Write([]byte(`{"Id":`)) // daemon created it; response was truncated
-				case "/containers/artex-mcp-t1-fixture/json":
+				case "/containers/" + mcpContainerName("t1", "fixture") + "/json":
 					_ = json.NewEncoder(w).Encode(map[string]any{"Id": "created-mcp", "Config": map[string]any{"Labels": map[string]string{LabelManagedBy: owner, LabelTask: "t1", LabelComponent: componentMCP, labelMCPName: "fixture"}}})
 				default:
 					f.ServeHTTP(w, r)
@@ -249,17 +315,65 @@ func TestMCPCancelDuringContainerStart(t *testing.T) {
 	}
 }
 
+func TestMCPContainerHardening(t *testing.T) {
+	f := &fakeDocker{}
+	created := make(chan struct {
+		Env        []string
+		HostConfig struct{ Tmpfs map[string]string }
+	}, 1)
+	b := newFakeDockerBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/containers/create" {
+			var spec struct {
+				Env        []string
+				HostConfig struct{ Tmpfs map[string]string }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&spec); err != nil {
+				t.Error(err)
+				http.Error(w, "invalid create", http.StatusBadRequest)
+				return
+			}
+			created <- spec
+			_ = json.NewEncoder(w).Encode(map[string]string{"Id": "new-mcp"})
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	tc := seedMCP(t, b)
+	m := tc.mcps["fixture"]
+	m.id = ""
+	if _, err := b.ensureMCP(t.Context(), tc, "fixture", m, b.cfg.MCPProfiles["fixture"], tc.mcpEpoch); err != nil {
+		t.Fatal(err)
+	}
+	spec := <-created
+	for _, dir := range []string{"/tmp", "/home/exec"} {
+		if !slices.Contains(strings.Split(spec.HostConfig.Tmpfs[dir], ","), "noexec") {
+			t.Errorf("%s permits execution", dir)
+		}
+	}
+	for _, want := range []string{"PYTHONPYCACHEPREFIX=" + WorkerPycachePrefix, "PYTHONDONTWRITEBYTECODE=1", "PYTHONNOUSERSITE=1"} {
+		if !slices.Contains(spec.Env, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+}
+
 func TestMCPRecoveryRetainsUnknownProfileForCleanup(t *testing.T) {
 	f := &fakeDocker{}
 	b := newFakeDockerBackend(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/containers/json" {
-			_ = json.NewEncoder(w).Encode([]any{map[string]any{"Id": "mcp-1", "Labels": map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "t1", LabelComponent: componentMCP, labelMCPName: "removed-profile", labelMCPConfig: "old"}}})
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{"Id": "mcp-1", "Labels": map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "t1", LabelComponent: componentMCP, labelMCPName: "removed-profile", labelMCPConfig: "old"}},
+				map[string]any{"Id": "proxy-1", "Labels": map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "t1", LabelComponent: ComponentProxy}},
+			})
 			return
 		}
 		f.ServeHTTP(w, r)
 	}))
 	if _, err := b.Recover(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if !f.seen("DELETE /containers/proxy-1") || f.seen("DELETE /containers/mcp-1") {
+		t.Fatal("recovery must discard the obsolete proxy and retain the MCP session")
 	}
 	if err := b.Delete(t.Context(), "t1"); err != nil {
 		t.Fatal(err)
@@ -358,8 +472,23 @@ func TestDockerMCPIsolation(t *testing.T) {
 	}
 	// Reconstruct state through Docker labels, then reuse the SAME MCP process.
 	recovered := NewDockerBackend(cfg)
+	// Recover removes obsolete proxies: limit discovery to this fixture so the
+	// live test cannot adopt or remove another runner's task containers.
+	transport := recovered.http.Transport
+	recovered.http.Transport = mcpTestTransport(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/containers/json" {
+			r = r.Clone(r.Context())
+			query := r.URL.Query()
+			query.Set("filters", fmt.Sprintf(`{"label":[%q,%q]}`, LabelManagedBy+"="+ManagedByRunner, LabelTask+"="+task))
+			r.URL.RawQuery = query.Encode()
+		}
+		return transport.RoundTrip(r)
+	})
 	if _, err := recovered.Recover(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+	if len(recovered.tasks) != 1 || recovered.tasks[task] == nil {
+		t.Fatal("recovery escaped the test task")
 	}
 	b = recovered
 	if out := invoke(task, "call", "step", 5000); !strings.Contains(string(out.Result), "counter=3;") {
@@ -413,8 +542,9 @@ func TestDockerMCPIsolation(t *testing.T) {
 		if failure == "slow" {
 			timeout = 300
 		}
-		if out := invoke(task, "call", failure, timeout); !out.Reset {
-			t.Fatalf("%s did not reset: %+v", failure, out)
+		out, callErr := b.MCP(t.Context(), task, MCPRequest{Server: "fixture", Method: "call", Name: "mcp__fixture__" + failure, Input: json.RawMessage(`{}`), TimeoutMS: timeout})
+		if !out.Reset || (callErr != nil && (failure != "slow" || !errors.Is(callErr, context.DeadlineExceeded))) {
+			t.Fatalf("%s did not reset: %+v %v", failure, out, callErr)
 		}
 		resp, err := b.dockerDo(t.Context(), http.MethodGet, "/containers/"+failedID+"/json", nil)
 		if err != nil {
@@ -494,7 +624,24 @@ func TestDockerREAImage(t *testing.T) {
 	}
 }
 
-const mcpFixture = `import json,sys,pathlib,time,subprocess,urllib.request,urllib.error
+type mcpTestTransport func(*http.Request) (*http.Response, error)
+
+func (f mcpTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+const mcpFixture = `import json,sys,pathlib,time,subprocess,urllib.request,urllib.error,shutil
+assert sys.dont_write_bytecode and sys.flags.no_user_site
+assert sys.pycache_prefix == '/usr/local/lib/artex-pycache'
+for directory in ['/tmp', '/home/exec']:
+ p=pathlib.Path(directory)/'noexec-fixture'
+ shutil.copy('/bin/true',p)
+ try:
+  subprocess.run([str(p)],check=True)
+ except PermissionError:
+  pass
+ else:
+  raise AssertionError('executable scratch directory: '+directory)
+ finally:
+  p.unlink()
 counter=0
 for line in sys.stdin:
  r=json.loads(line)
@@ -525,3 +672,38 @@ for line in sys.stdin:
  else: result={}
  print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
 `
+
+func TestMCPNamesDoNotCollideAcrossTaskBoundaries(t *testing.T) {
+	if mcpContainerName("task-a", "b") == mcpContainerName("task", "a-b") {
+		t.Fatal("ambiguous task/name pair")
+	}
+}
+func TestMCPDeadPIDResetsContainer(t *testing.T) {
+	f := &fakeDocker{execStatus: http.StatusConflict}
+	b := newFakeDockerBackend(t, f)
+	tc := seedMCP(t, b)
+	if _, err := b.MCP(t.Context(), "t1", MCPRequest{Server: "fixture", Method: "list", TimeoutMS: 1000}); err == nil {
+		t.Fatal("dead PID accepted")
+	}
+	if !f.seen("DELETE /containers/mcp-1") || tc.mcps["fixture"].id != "" || f.seen("DELETE /containers/worker-1") {
+		t.Fatal("dead MCP not cleaned up independently")
+	}
+}
+func TestMCPProfilesRejectControlCharacters(t *testing.T) {
+	for _, field := range []string{"image", "command", "args"} {
+		for _, control := range []string{"\x00", "\n", "\u202e"} {
+			profile := map[string]any{"image": "tools:local", "command": "/usr/bin/rea", "memory_mib": 512}
+			if field == "args" {
+				profile[field] = []string{"arg" + control}
+			} else {
+				profile[field] = profile[field].(string) + control
+			}
+			raw, _ := json.Marshal(map[string]any{"test": profile})
+			path := filepath.Join(t.TempDir(), "profiles.json")
+			os.WriteFile(path, raw, 0600)
+			if _, err := LoadMCPProfiles(path); err == nil {
+				t.Fatalf("accepted control in %s", field)
+			}
+		}
+	}
+}

@@ -3,8 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -15,19 +20,144 @@ import (
 type testTaskMCPRunner struct {
 	requests []sandbox.MCPRequest
 	task     string
+	respond  func(context.Context) (sandbox.MCPResponse, error)
+}
+
+func TestTaskMCPRefreshesScopeOnEveryRequest(t *testing.T) {
+	r := &testTaskMCPRunner{}
+	domains, cidrs := []string{"approved.test"}, []string{"198.51.100.7/32"}
+	ctx := agent.WithSandboxRunInfo(t.Context(), agent.SandboxRunInfo{
+		TaskID: "17", ScopeDomains: []string{"stale.test"}, ScopeCIDRs: []string{"192.0.2.1/32"},
+		ResolveScope: func() ([]string, []string) { return domains, cidrs },
+	})
+	client := &taskMCPClient{runner: r, taskID: "17", name: "fixture", timeout: 1000}
+	tools, err := client.Tools(ctx)
+	if err != nil || len(tools) != 1 {
+		t.Fatalf("tools=%v, error=%v", tools, err)
+	}
+	check := func() {
+		t.Helper()
+		got := r.requests[len(r.requests)-1]
+		if !reflect.DeepEqual(got.ScopeDomains, domains) || !reflect.DeepEqual(got.ScopeCIDRs, cidrs) {
+			t.Fatalf("stale MCP scope: domains=%v cidrs=%v", got.ScopeDomains, got.ScopeCIDRs)
+		}
+	}
+	check()
+	// Reuse the same context and discovered tool after approval, then revocation.
+	for _, approved := range []bool{true, false} {
+		domains, cidrs = nil, nil
+		if approved {
+			domains, cidrs = []string{"new.test"}, []string{"198.51.100.8/32"}
+		}
+		result, err := tools[0].Call(ctx, json.RawMessage(`{}`), nil)
+		if err != nil || result.IsError {
+			t.Fatalf("call: %v %+v", err, result)
+		}
+		check()
+	}
 }
 
 func (r *testTaskMCPRunner) Exec(context.Context, string, sandbox.ExecRequest) (sandbox.ExecResponse, error) {
 	panic("MCP must not use Bash exec")
 }
-func (r *testTaskMCPRunner) MCP(_ context.Context, id string, req sandbox.MCPRequest) (sandbox.MCPResponse, error) {
+func (r *testTaskMCPRunner) MCP(ctx context.Context, id string, req sandbox.MCPRequest) (sandbox.MCPResponse, error) {
 	r.task = id
 	r.requests = append(r.requests, req)
+	if r.respond != nil {
+		return r.respond(ctx)
+	}
 	if req.Method == "list" {
 		return sandbox.MCPResponse{Tools: []sandbox.MCPTool{{Name: "mcp__fixture__read", Schema: map[string]any{"type": "object"}}}}, nil
 	}
 	b, _ := json.Marshal(actool.Text(string(req.Input)))
 	return sandbox.MCPResponse{Result: b}, nil
+}
+
+func TestTaskMCPPausesOnlyForRunnerOutages(t *testing.T) {
+	old := agent.CurrentSandboxExecutor()
+	t.Cleanup(func() { agent.SetSandboxExecutor(old) })
+	for _, tc := range []struct {
+		name     string
+		err      error
+		response sandbox.MCPResponse
+		pause    bool
+	}{
+		{name: "runner unavailable", err: sandbox.ErrRunnerUnavailable, pause: true},
+		{name: "Docker unavailable", err: sandbox.ErrDockerUnavailable, pause: true},
+		{name: "invalid request", err: sandbox.ErrBadRequest},
+		{name: "tool error", response: sandbox.MCPResponse{Error: "ordinary tool error"}},
+		{name: "wrapped cancellation", err: errors.Join(sandbox.ErrRunnerUnavailable, context.Canceled)},
+		{name: "wrapped deadline", err: errors.Join(sandbox.ErrDockerUnavailable, context.DeadlineExceeded)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &testTaskMCPRunner{respond: func(context.Context) (sandbox.MCPResponse, error) { return tc.response, tc.err }}
+			pauses := 0
+			agent.SetSandboxExecutor(&agent.SandboxExecutor{Mode: sandbox.ModeRequired, Runner: r, OnUnavailable: func(id string, err error) {
+				if id != "17" || !sandbox.IsUnavailable(err) {
+					t.Errorf("unexpected pause: %s %v", id, err)
+				}
+				pauses++
+			}})
+			ctx := agent.WithSandboxRunInfo(t.Context(), agent.SandboxRunInfo{TaskID: "17"})
+			client, err := connectTaskMCP(ctx, &db.MCPServer{Name: "fixture"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, method := range []string{"list", "call"} {
+				_, err := client.(*taskMCPClient).request(ctx, sandbox.MCPRequest{Method: method})
+				if err == nil {
+					t.Fatal("failed request succeeded")
+				}
+			}
+			want := 0
+			if tc.pause {
+				want = 2
+			}
+			if pauses != want {
+				t.Fatalf("pauses=%d, want %d", pauses, want)
+			}
+			// Invalid identity and pre-canceled requests never reach the runner or pause a task.
+			canceled, cancel := context.WithCancel(ctx)
+			cancel()
+			for _, invalid := range []context.Context{t.Context(), agent.WithSandboxRunInfo(t.Context(), agent.SandboxRunInfo{TaskID: "other"}), canceled} {
+				if _, err := client.Tools(invalid); err == nil {
+					t.Fatal("invalid request succeeded")
+				}
+			}
+			if len(r.requests) != 2 || pauses != want {
+				t.Fatal("invalid request reached runner or paused task")
+			}
+		})
+	}
+}
+
+func TestTaskMCPRequestDeadlineDoesNotPause(t *testing.T) {
+	canceled := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req sandbox.MCPRequest
+		if json.NewDecoder(r.Body).Decode(&req) != nil || req.TimeoutMS != 100 {
+			t.Error("configured timeout was not propagated")
+		}
+		<-r.Context().Done() // model setup/queueing that has not produced a response
+		close(canceled)
+	}))
+	defer server.Close()
+	client := &taskMCPClient{runner: sandbox.NewClient(server.URL, "token"), taskID: "17", name: "fixture", timeout: 100,
+		onUnavailable: func(string, error) { t.Error("request deadline paused the task") }}
+	ctx := agent.WithSandboxRunInfo(t.Context(), agent.SandboxRunInfo{TaskID: "17"})
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if _, err := client.Tools(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline: %v", err)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("configured timeout was ignored")
+	}
+	select {
+	case <-canceled:
+	case <-time.After(time.Second):
+		t.Fatal("timed-out HTTP request was not canceled")
+	}
 }
 
 func TestTaskMCPUsesOnlyAdministratorRuntimeIdentity(t *testing.T) {
