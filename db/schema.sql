@@ -332,7 +332,7 @@ ALTER TABLE activity ADD COLUMN IF NOT EXISTS metadata JSONB NOT NULL DEFAULT '{
 ALTER TABLE activity ADD COLUMN IF NOT EXISTS main_seg INTEGER;
 CREATE INDEX IF NOT EXISTS idx_act_node  ON activity(exploration_id, node_id, id);
 CREATE INDEX IF NOT EXISTS idx_act_since ON activity(exploration_id, id);
-CREATE INDEX IF NOT EXISTS idx_act_tool_call ON activity(exploration_id, sha256(convert_to(tool_use_id, 'UTF8')), id)
+CREATE INDEX IF NOT EXISTS idx_act_tool_call ON activity(exploration_id, hashtextextended(tool_use_id, 0), id)
   WHERE kind IN ('tool_use', 'tool_result');
 -- Main/Plan history pages filter by worker (both carry NULL node_id, so idx_act_node
 -- can't distinguish them); this covers reverse pagination of those sessions.
@@ -1085,7 +1085,7 @@ CREATE TABLE IF NOT EXISTS conversation_activities (
     created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_conv_act ON conversation_activities(conversation_id, id);
-CREATE INDEX IF NOT EXISTS idx_conv_act_tool_call ON conversation_activities(conversation_id, sha256(convert_to(tool_use_id, 'UTF8')), id)
+CREATE INDEX IF NOT EXISTS idx_conv_act_tool_call ON conversation_activities(conversation_id, hashtextextended(tool_use_id, 0), id)
   WHERE kind IN ('tool_use', 'tool_result');
 
 -- =====================================================================

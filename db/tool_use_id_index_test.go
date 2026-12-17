@@ -18,8 +18,8 @@ func TestLongToolUseIDIndexedWithoutBtreeOverflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, needle := range []string{
-		"CREATE INDEX IF NOT EXISTS idx_act_tool_call ON activity(exploration_id, sha256(convert_to(tool_use_id, 'UTF8')), id)",
-		"CREATE INDEX IF NOT EXISTS idx_conv_act_tool_call ON conversation_activities(conversation_id, sha256(convert_to(tool_use_id, 'UTF8')), id)",
+		"CREATE INDEX IF NOT EXISTS idx_act_tool_call ON activity(exploration_id, hashtextextended(tool_use_id, 0), id)",
+		"CREATE INDEX IF NOT EXISTS idx_conv_act_tool_call ON conversation_activities(conversation_id, hashtextextended(tool_use_id, 0), id)",
 	} {
 		if !strings.Contains(string(schema), needle) {
 			t.Fatalf("schema.sql missing hashed index %q", needle)
@@ -47,7 +47,7 @@ func TestLongToolUseIDIndexedWithoutBtreeOverflow(t *testing.T) {
 	}
 	var gotID string
 	if err := d.QueryRow(
-		`SELECT tool_use_id FROM activity WHERE exploration_id=$1 AND sha256(convert_to(tool_use_id, 'UTF8')) = sha256(convert_to($2, 'UTF8')) AND tool_use_id=$2 AND kind='tool_use'`,
+		`SELECT tool_use_id FROM activity WHERE exploration_id=$1 AND hashtextextended(tool_use_id, 0) = hashtextextended($2, 0) AND tool_use_id=$2 AND kind='tool_use'`,
 		expID, longID,
 	).Scan(&gotID); err != nil || gotID != longID {
 		t.Fatalf("query activity by long tool_use_id: got=%q err=%v", gotID, err)
@@ -68,7 +68,7 @@ func TestLongToolUseIDIndexedWithoutBtreeOverflow(t *testing.T) {
 	}
 	gotID = ""
 	if err := d.QueryRow(
-		`SELECT tool_use_id FROM conversation_activities WHERE conversation_id=$1 AND sha256(convert_to(tool_use_id, 'UTF8')) = sha256(convert_to($2, 'UTF8')) AND tool_use_id=$2 AND kind='tool_use'`,
+		`SELECT tool_use_id FROM conversation_activities WHERE conversation_id=$1 AND hashtextextended(tool_use_id, 0) = hashtextextended($2, 0) AND tool_use_id=$2 AND kind='tool_use'`,
 		conv.ID, longID,
 	).Scan(&gotID); err != nil || gotID != longID {
 		t.Fatalf("query conversation_activities by long tool_use_id: got=%q err=%v", gotID, err)

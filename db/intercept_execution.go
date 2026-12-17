@@ -53,7 +53,7 @@ func (d *DB) GetInterceptExecution(id int64) (*InterceptExecution, error) {
 		return nil, ErrInterceptExecutionUnavailable
 	}
 	// Three matches suffice to detect duplicate IDs without loading a transcript.
-	rows, err := d.Query(query+` AND sha256(convert_to(tool_use_id, 'UTF8')) = sha256(convert_to($2, 'UTF8')) AND tool_use_id=$2 AND kind IN ('tool_use','tool_result') ORDER BY id LIMIT 3`, scope, audit.ToolUseID)
+	rows, err := d.Query(query+` AND hashtextextended(tool_use_id, 0) = hashtextextended($2, 0) AND tool_use_id=$2 AND kind IN ('tool_use','tool_result') ORDER BY id LIMIT 3`, scope, audit.ToolUseID)
 	if err != nil {
 		return nil, err
 	}
