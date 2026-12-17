@@ -924,6 +924,37 @@ func (b *DockerBackend) hostPathForDest(ctx context.Context, dest string) string
 	return ""
 }
 
+// hostPathForRoot returns the host Source backing containerRoot from the
+// runner's own mounts, matching the longest exact or ancestor destination
+// (supporting Docker Desktop shared named volumes mounted at /app/data).
+func (b *DockerBackend) hostPathForRoot(ctx context.Context, containerRoot string) string {
+	cleanRoot := filepath.Clean(containerRoot)
+	bestLen := -1
+	bestSource := ""
+	for _, m := range b.selfMounts(ctx) {
+		if m.Source == "" || m.Destination == "" {
+			continue
+		}
+		if m.Type != "" && m.Type != "bind" && m.Type != "volume" {
+			continue
+		}
+		cleanDest := filepath.Clean(m.Destination)
+		rel, err := filepath.Rel(cleanDest, cleanRoot)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		if len(cleanDest) > bestLen {
+			bestLen = len(cleanDest)
+			if rel == "." {
+				bestSource = m.Source
+			} else {
+				bestSource = filepath.Join(m.Source, rel)
+			}
+		}
+	}
+	return bestSource
+}
+
 func (b *DockerBackend) resolveHostWorkspaceRoot(ctx context.Context) string {
 	cur := b.hostRoot(&b.cfg.HostWorkspaceRoot)
 	if filepath.IsAbs(cur) && cur != b.cfg.WorkspaceRoot {
@@ -931,7 +962,7 @@ func (b *DockerBackend) resolveHostWorkspaceRoot(ctx context.Context) string {
 	}
 	// When running inside Docker (artex-runner container), inspect our own container
 	// mounts via the Docker API to discover the exact host path backing WorkspaceRoot.
-	if h := b.hostPathForDest(ctx, b.cfg.WorkspaceRoot); h != "" {
+	if h := b.hostPathForRoot(ctx, b.cfg.WorkspaceRoot); h != "" {
 		b.setHostRoot(&b.cfg.HostWorkspaceRoot, h)
 		return h
 	}
@@ -946,7 +977,7 @@ func (b *DockerBackend) resolveHostAuditRoot(ctx context.Context) string {
 	if filepath.IsAbs(cur) && cur != b.cfg.AuditRoot {
 		return cur
 	}
-	if h := b.hostPathForDest(ctx, b.cfg.AuditRoot); h != "" {
+	if h := b.hostPathForRoot(ctx, b.cfg.AuditRoot); h != "" {
 		b.setHostRoot(&b.cfg.HostAuditRoot, h)
 		return h
 	}

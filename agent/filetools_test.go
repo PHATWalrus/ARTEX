@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -342,6 +343,52 @@ func TestConfinedFileToolsKeepSDKContract(t *testing.T) {
 			!reflect.DeepEqual(tl.InputSchema(), want.InputSchema()) ||
 			tl.IsReadOnly(json.RawMessage(`{}`)) != want.IsReadOnly(json.RawMessage(`{}`)) {
 			t.Errorf("%s: metadata differs from the SDK tool", tl.Name())
+		}
+	}
+}
+
+func TestConfinedFileToolsSupportContainerWorkspacePathsInSandbox(t *testing.T) {
+	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
+	t.Cleanup(func() { SetSandboxExecutor(nil) })
+
+	base := t.TempDir()
+	work := filepath.Join(base, "tasks", "1", "i11")
+	sibling := filepath.Join(base, "tasks", "1", "i12")
+	for _, d := range []string{work, sibling} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sibling, "secret.txt"), []byte("sibling"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tools := map[string]actool.CoreTool{}
+	for _, tl := range defaultTools(base) {
+		tools[tl.Name()] = tl
+	}
+	tc := &actool.ToolContext{WorkingDir: work}
+
+	writeIn, _ := json.Marshal(map[string]any{"file_path": "/workspace/i11/probe.txt", "content": "hello"})
+	if res, err := tools["Write"].Call(context.Background(), writeIn, tc); err != nil || res.IsError {
+		t.Fatalf("Write via /workspace/i11 failed: err=%v res=%s", err, res.Flatten())
+	}
+	readIn, _ := json.Marshal(map[string]any{"file_path": "/workspace/i11/probe.txt"})
+	if res, err := tools["Read"].Call(context.Background(), readIn, tc); err != nil || res.IsError || !strings.Contains(res.Flatten(), "hello") {
+		t.Fatalf("Read via /workspace/i11 failed: err=%v res=%s", err, res.Flatten())
+	}
+	globIn, _ := json.Marshal(map[string]any{"pattern": "*.txt"})
+	if res, err := tools["Glob"].Call(context.Background(), globIn, tc); err != nil || res.IsError || !strings.Contains(res.Flatten(), "/workspace/i11/probe.txt") {
+		t.Fatalf("Glob did not use container path: err=%v res=%s", err, res.Flatten())
+	}
+
+	for _, bad := range []string{"/workspace/i12/secret.txt", "/workspace/i11/../i12/secret.txt", "/app/data/tasks/1/i12/secret.txt"} {
+		badIn, _ := json.Marshal(map[string]any{"file_path": bad})
+		res, err := tools["Read"].Call(context.Background(), badIn, tc)
+		if err != nil || !res.IsError {
+			t.Fatalf("Read(%q) should fail: err=%v res=%s", bad, err, res.Flatten())
+		}
+		if strings.Contains(res.Flatten(), work) {
+			t.Fatalf("refusal leaked host path %q: %s", work, res.Flatten())
 		}
 	}
 }

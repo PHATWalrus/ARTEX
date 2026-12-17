@@ -103,10 +103,62 @@ func (t *confinedFileTool) Call(_ context.Context, in json.RawMessage, tc *actoo
 // model knows it by: absolute paths inside it are accepted and outputs use it.
 type workRoot struct {
 	*os.Root
-	dir string
+	dir          string
+	containerDir string
 	// captured is set by capture: the result text still has to go through
 	// actool.Capture once the call has left the file tool identity.
 	captured bool
+}
+
+func (w *workRoot) displayDir() string {
+	if w.containerDir != "" {
+		return w.containerDir
+	}
+	return w.dir
+}
+
+// TaskWorkspaceContainerPath maps a host path under <workDir>/tasks/<taskID>(/<subpath>)?
+// to /workspace(/<subpath>)? when ARTEX_SANDBOX=required is active, and
+// returns targetPath unchanged otherwise (including non-task paths like sessions/).
+func TaskWorkspaceContainerPath(workDir, targetPath string) string {
+	if !SandboxRequired() || strings.TrimSpace(workDir) == "" || strings.TrimSpace(targetPath) == "" {
+		return targetPath
+	}
+	absWork, err := filepath.Abs(workDir)
+	if err != nil {
+		return targetPath
+	}
+	absTarget, err := filepath.Abs(targetPath)
+	if err != nil {
+		return targetPath
+	}
+	rel, err := filepath.Rel(absWork, absTarget)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return targetPath
+	}
+	if mapped := sandboxContainerDir(rel); mapped != "" {
+		return mapped
+	}
+	return targetPath
+}
+
+// sandboxContainerDir maps <base>/tasks/<taskID>(/<subpath>)? to /workspace(/<subpath>)?
+// when sandbox mode is active so file tools accept the container path shown in
+// agent prompts without leaking or refusing it.
+func sandboxContainerDir(relFromBase string) string {
+	if !SandboxRequired() {
+		return ""
+	}
+	slash := filepath.ToSlash(filepath.Clean(relFromBase))
+	rest, ok := strings.CutPrefix(slash, "tasks/")
+	if !ok || rest == "" {
+		return ""
+	}
+	_, sub, hasSub := strings.Cut(rest, "/")
+	if !hasSub || sub == "" || sub == "." {
+		return "/workspace"
+	}
+	return path.Clean("/workspace/" + sub)
 }
 
 // capture returns s unbounded and marks the call for actool.Capture in Call.
@@ -166,12 +218,13 @@ func openWorkRoot(base, dir string) (*workRoot, error) {
 		}
 		r = next
 	}
-	return &workRoot{Root: r, dir: absDir}, nil
+	return &workRoot{Root: r, dir: absDir, containerDir: sandboxContainerDir(rel)}, nil
 }
 
 // rel maps a model-supplied path to a path relative to the root. Empty means the
-// working directory itself. An absolute path must lie inside the working directory;
-// ".." leading out of it is refused here, and os.Root refuses any symlink that does.
+// working directory itself. An absolute path must lie inside the working directory
+// (or its /workspace container alias in sandbox mode); ".." leading out of it is
+// refused here, and os.Root refuses any symlink that does.
 func (w *workRoot) rel(p string) (string, error) {
 	if strings.ContainsRune(p, 0) {
 		return "", errOutsideWorkDir
@@ -180,7 +233,13 @@ func (w *workRoot) rel(p string) (string, error) {
 		return ".", nil
 	}
 	if filepath.IsAbs(p) {
-		r, err := filepath.Rel(w.dir, filepath.Clean(p))
+		cleanP := filepath.Clean(p)
+		r, err := filepath.Rel(w.dir, cleanP)
+		if (err != nil || !filepath.IsLocal(r)) && w.containerDir != "" {
+			if cr, cerr := filepath.Rel(w.containerDir, cleanP); cerr == nil && filepath.IsLocal(cr) {
+				r, err = cr, nil
+			}
+		}
 		if err != nil {
 			return "", errOutsideWorkDir
 		}
@@ -195,7 +254,7 @@ func (w *workRoot) rel(p string) (string, error) {
 
 // refuse answers a path outside the working directory.
 func (w *workRoot) refuse(p string) actool.Result {
-	return actool.Errorf(fmt.Sprintf("Error: %s is outside the working directory %s. File tools only reach paths inside it (a symlink that leads out of it is refused too). To read a file elsewhere that your shell may access, use Bash.", p, w.dir))
+	return actool.Errorf(fmt.Sprintf("Error: %s is outside the working directory %s. File tools only reach paths inside it (a symlink that leads out of it is refused too). To read a file elsewhere that your shell may access, use Bash.", p, w.displayDir()))
 }
 
 // readFile reads a regular file inside the root. A file with more than one hard
@@ -562,7 +621,7 @@ func runConfinedGlob(w *workRoot, input json.RawMessage, tc *actool.ToolContext)
 			if info, e := w.Lstat(filepath.FromSlash(p)); e == nil {
 				mod = info.ModTime().UnixNano()
 			}
-			matches = append(matches, match{filepath.Join(w.dir, filepath.FromSlash(p)), mod})
+			matches = append(matches, match{filepath.Join(w.displayDir(), filepath.FromSlash(p)), mod})
 		}
 		return nil
 	})
