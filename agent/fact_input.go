@@ -34,9 +34,16 @@ const factASCIISpace = "\t "
 const factHSpace = "\t \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000"
 
 func factAssetIDSchema() map[string]any {
+	// Keep anyOf as the sole keyword on the item schema so Vertex AI / Gemini
+	// function-calling accepts it cleanly alongside integer/string validation.
 	return map[string]any{
-		"type": []string{"integer", "string"}, "minimum": 1,
-		"pattern": "^[" + factHSpace + "]*[+]?0*[1-9][0-9]*[" + factHSpace + "]*$",
+		"anyOf": []any{
+			map[string]any{"type": "integer", "minimum": 1},
+			map[string]any{
+				"type":    "string",
+				"pattern": "^[" + factHSpace + "]*[+]?0*[1-9][0-9]*[" + factHSpace + "]*$",
+			},
+		},
 	}
 }
 

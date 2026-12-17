@@ -187,7 +187,8 @@ func TestRecordFactSchemaMatchesStrings(t *testing.T) {
 			t.Errorf("summary gap %q: TrimSpace unexpectedly non-empty", gap)
 		}
 	}
-	id := regexp.MustCompile(factAssetIDSchema()["pattern"].(string))
+	branches := factAssetIDSchema()["anyOf"].([]any)
+	id := regexp.MustCompile(branches[1].(map[string]any)["pattern"].(string))
 	for _, value := range []string{"1", "001", "+1", " +001 ", "\u200312\u3000", "", "0", "-1", "1.5", "a"} {
 		raw, _ := json.Marshal(value)
 		if got, want := id.MatchString(value), pid(raw) > 0; got != want {
@@ -240,6 +241,28 @@ func TestRecordFactSchemaPatternsAreAnchored(t *testing.T) {
 		}
 	}
 	walk("record_fact", recordFactSchema())
+}
+
+// Gemini / Vertex AI rejects any schema object that combines anyOf / any_of
+// with sibling keywords such as minimum, pattern, or description (#1660).
+func TestRecordFactSchemaAnyOfHasNoSiblings(t *testing.T) {
+	var check func(path string, v any)
+	check = func(path string, v any) {
+		switch m := v.(type) {
+		case map[string]any:
+			if _, has := m["anyOf"]; has && len(m) != 1 {
+				t.Errorf("%s sets sibling keywords alongside anyOf: %v", path, m)
+			}
+			for k, child := range m {
+				check(path+"."+k, child)
+			}
+		case []any:
+			for i, child := range m {
+				check(fmt.Sprintf("%s[%d]", path, i), child)
+			}
+		}
+	}
+	check("record_fact", recordFactSchema())
 }
 
 // A model that fills every declared property of the earlier schema sends the
