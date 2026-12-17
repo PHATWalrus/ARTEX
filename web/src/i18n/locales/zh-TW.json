@@ -3006,5 +3006,7 @@
   "Token budget (optional)": "權杖上限（選填）",
   "Turn budget (optional)": "回合上限（選填）",
   "Server default": "伺服器預設值",
-  "Blank or 0 uses the server default for that field. You can only lower server limits. The task may start wrapping up early to reserve resources or if the next cycle is estimated to cost too much. If spending reaches a limit plus its reserve, running work may be canceled and the task may time out without a final verdict.": "留空或填入 0 的欄位會使用伺服器對應的預設值。只能調低伺服器上限。為了預留資源，或當下一輪的預估用量過高時，任務可能提早進入收尾階段。用量達到上限與預留量的總和時，執行中的工作可能遭到取消，任務可能逾時結束而沒有最終判定。"
+  "Blank or 0 uses the server default for that field. You can only lower server limits. The task may start wrapping up early to reserve resources or if the next cycle is estimated to cost too much. If spending reaches a limit plus its reserve, running work may be canceled and the task may time out without a final verdict.": "留空或填入 0 的欄位會使用伺服器對應的預設值。只能調低伺服器上限。為了預留資源，或當下一輪的預估用量過高時，任務可能提早進入收尾階段。用量達到上限與預留量的總和時，執行中的工作可能遭到取消，任務可能逾時結束而沒有最終判定。",
+  "Removes the reasoning_content field from assistant messages replayed in chat history (openai format). Enable it for gateways that reject the field on input with 422 extra_forbidden (Mistral, including behind a proxy under a different host); leave it off for DeepSeek-style endpoints, which require the field echoed back verbatim.": "從聊天歷史中重播的助手訊息中移除 reasoning_content 欄位（openai 格式）。對於在輸入時以 422 extra_forbidden 拒絕該欄位的閘道請啟用（包括 Mistral，也包括位於其他主機的代理之後的情況）；對於要求原樣回傳該欄位的 DeepSeek 類介面請保持關閉。",
+  "Strip reasoning on replay · reasoning_content": "從輸出中移除思考內容 · reasoning_content"
 }
