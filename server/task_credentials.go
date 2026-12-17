@@ -76,7 +76,7 @@ func (s *Server) addTaskCredential(w http.ResponseWriter, r *http.Request) {
 	// An empty password stays allowed here — the "agent generates" mode.
 	c, err := s.m.PG().UpsertTaskCredential(id, db.TaskCredentialInput{
 		Domain: req.Domain, Username: req.Username, Password: req.Password,
-		Source: db.TaskCredentialSourceUser, Note: req.Note,
+		Source: "user", Note: req.Note,
 	})
 	if err != nil {
 		writeErr(w, 400, err.Error())

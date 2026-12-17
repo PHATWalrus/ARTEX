@@ -19,6 +19,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -818,6 +819,11 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 	// under the noise profile (off by default: the base transport itself). It is
 	// resolved per request, so a changed profile applies to the next call.
 	var base http.RoundTripper = http.DefaultTransport
+	if toolProxy.own == "" && toolProxy.caFile != "" && !agent.SandboxRequired() {
+		if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+			toolProxy.url = agent.RecordingProxyTaskURLFor(toolProxy.url, strconv.FormatInt(ri.TaskID, 10), false)
+		}
+	}
 	tr, recorder := s.httpToolTransport(ctx, key, toolProxy)
 	if httpToolTransportHook != nil {
 		httpToolTransportHook()
@@ -832,7 +838,14 @@ func (s *Server) runHTTPTool(ctx context.Context, key string, execRaw json.RawMe
 		if _, scoped := intercept.TargetScopeFromContext(ctx); scoped && toolProxy.own != "" {
 			proxyDial = intercept.PinnedDialerDirectAt(key)
 		}
-		tr = sandboxHTTPTransport(tr, policyFn, proxyDial)
+		// Through the recording proxy (use_recording_proxy with capture on)
+		// the transport dials the proxy, not the target: that hop is opened
+		// without the egress check. The tool's own proxy stays a checked hop.
+		hop := ""
+		if toolProxy.own == "" {
+			hop = agent.SandboxProxyHop(toolProxy.url)
+		}
+		tr = sandboxHTTPTransportVia(tr, policyFn, hop, proxyDial)
 	}
 	if tr != nil {
 		base = tr
@@ -1018,6 +1031,13 @@ func sandboxRedirectCheck(policy func(context.Context) *sandbox.EgressPolicy, ch
 // the approval is not dialled. A derived exemption does not compare: it dials
 // the address the sandbox dialer allowed.
 func sandboxHTTPTransport(tr *http.Transport, policy func(context.Context) *sandbox.EgressPolicy, proxyDial func(ctx context.Context, network, addr, at string) (net.Conn, error)) *http.Transport {
+	return sandboxHTTPTransportVia(tr, policy, "", proxyDial)
+}
+
+// sandboxHTTPTransportVia is sandboxHTTPTransport for a transport whose proxy
+// is the recording proxy at hop (agent.SandboxProxyHop): the connection to
+// exactly hop is not checked against the policy, every other one is.
+func sandboxHTTPTransportVia(tr *http.Transport, policy func(context.Context) *sandbox.EgressPolicy, hop string, proxyDial func(ctx context.Context, network, addr, at string) (net.Conn, error)) *http.Transport {
 	if tr == nil {
 		base, ok := http.DefaultTransport.(*http.Transport)
 		if !ok {
@@ -1039,7 +1059,7 @@ func sandboxHTTPTransport(tr *http.Transport, policy func(context.Context) *sand
 				return proxyDial(ctx, network, addr, at)
 			}
 		}
-		return agent.SandboxScopeDialContext("http tool", pol, dial)(ctx, network, addr)
+		return agent.SandboxScopeDialContextVia("http tool", pol, hop, dial)(ctx, network, addr)
 	}
 	return tr
 }

@@ -3,8 +3,6 @@ package agent
 import (
 	"strings"
 	"testing"
-
-	"github.com/Autumn-27/artex/sandbox"
 )
 
 func TestProxyEnvEmptyIsNil(t *testing.T) {
@@ -75,14 +73,27 @@ func TestProxyEnvMarksOnlyTheRecordingProxy(t *testing.T) {
 	check(proxyEnv("http://u:p@10.0.0.1:3128", ""), "http://u:p@10.0.0.1:3128", "capture off")
 }
 
-func TestSandboxAwareProxyEnvSkipsPanelProxyInSandboxMode(t *testing.T) {
-	SetSandboxExecutor(&SandboxExecutor{Mode: sandbox.ModeRequired})
-	t.Cleanup(func() { SetSandboxExecutor(nil) })
-	if env := sandboxAwareProxyEnv("http://127.0.0.1:8788", "/app/data/traffic/_ca/mitmproxy-ca-cert.pem"); env != nil {
-		t.Fatalf("sandboxAwareProxyEnv in required mode = %v, want nil", env)
+func TestProxyEnvForTaskSignsRecordingProxy(t *testing.T) {
+	tr := registerRealRecordingProxy(t)
+	env := proxyEnvForTask(tr.ProxyAddr(), "/data/ca.pem", 42)
+	want := tr.TaskProxyURL(tr.ProxyAddr(), "42", true)
+	found := false
+	for _, e := range env {
+		if k, v, _ := strings.Cut(e, "="); k == "HTTP_PROXY" {
+			found = true
+			if v != want {
+				t.Fatalf("HTTP_PROXY = %q, want %q", v, want)
+			}
+		}
 	}
-	SetSandboxExecutor(nil)
-	if env := sandboxAwareProxyEnv("http://127.0.0.1:8788", "/data/ca.pem"); len(env) == 0 {
-		t.Fatal("sandboxAwareProxyEnv outside sandbox mode returned empty env")
+	if !found {
+		t.Fatalf("HTTP_PROXY missing in %v", env)
+	}
+	// Non-recording global proxy must stay untouched even with a taskID.
+	globalEnv := proxyEnvForTask("http://u:p@10.0.0.1:3128", "", 42)
+	for _, e := range globalEnv {
+		if k, v, _ := strings.Cut(e, "="); k == "HTTP_PROXY" && v != "http://u:p@10.0.0.1:3128" {
+			t.Fatalf("global proxy was modified: %q", v)
+		}
 	}
 }

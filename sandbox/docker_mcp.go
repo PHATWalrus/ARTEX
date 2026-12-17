@@ -41,9 +41,28 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 	}
 	epoch := tc.mcpEpoch
 	b.mu.Unlock()
-	if _, err := b.ensureTaskState(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, &epoch); err != nil {
+	var state *captureRequest
+	chained := req.Capture != nil && b.cfg.CaptureUpstream != ""
+	if chained {
+		if err := b.writeCaptureCA(taskID, req.Capture.CACertPEM); err != nil {
+			return out, fmt.Errorf("write capture CA: %w", err)
+		}
+	}
+	if req.captureSet || req.Capture != nil {
+		state = &captureRequest{on: req.Capture != nil}
+		if req.Capture != nil {
+			state.token = req.Capture.Token
+		}
+	}
+	// The request's block rules are part of the proxy policy, as for Exec: a
+	// call without them would replace the task's proxy by one with no rule.
+	if _, err := b.ensureTaskState(ctx, tc, req.ScopeDomains, req.ScopeCIDRs, req.DenyRules, &epoch, state); err != nil {
 		return out, err
 	}
+	// The proxy owns the rules and capture state.
+	req.DenyRules = nil
+	req.Capture = nil
+	req.captureSet = false
 	tc.cleanupMu.Lock()
 	if tc.mcps == nil {
 		tc.mcps = make(map[string]*mcpContainer)
@@ -73,10 +92,13 @@ func (b *DockerBackend) MCP(ctx context.Context, taskID string, req MCPRequest) 
 		return b.removeMCP(ctx, m, id)
 	}
 	raw, _ := json.Marshal(req)
+	// No policy mode: MCP containers are administrator-supplied images with
+	// their own mounts, and an older bridge image carries a wrapper that would
+	// reject the flag. They keep the argv they were built for.
 	res, err := b.execContainer(ctx, id, ExecRequest{
 		Argv:    append([]string{MCPBridge, "--call"}, mcpPayloadArgs(raw)...),
 		Workdir: "/workspace", TimeoutMS: req.TimeoutMS + 10000,
-	}, cleanup)
+	}, cleanup, "")
 	if err != nil {
 		cleanupErr := cleanup(ctx)
 		out.Reset = cleanupErr == nil
@@ -135,6 +157,10 @@ func (b *DockerBackend) ensureMCP(ctx context.Context, tc *taskContainers, name 
 	}
 	proxy := ProxyName(tc.taskID)
 	env := mcpContainerEnv(proxy)
+	if len(b.cfg.ADBAllowEndpoints) > 0 {
+		socksURL := fmt.Sprintf("socks5h://%s:%d", proxy, DefaultSocksPort)
+		env = append(env, adbClientEnv(b.cfg.ADBAllowEndpoints[0], socksURL, b.cfg.ADBSerial)...)
+	}
 	// The bridge applies only the administrator's explicit process environment.
 	containerName := mcpContainerName(tc.taskID, name)
 	id, err := b.createContainer(ctx, containerName, map[string]any{

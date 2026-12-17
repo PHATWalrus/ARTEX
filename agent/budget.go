@@ -223,8 +223,9 @@ func (s BudgetState) Line() string {
 // IntentMeter meters one worker run against min(intent budget, task remaining
 // above the reserve).
 type IntentMeter struct {
-	l     *BudgetLedger
-	spent Spend // guarded by l.mu
+	l        *BudgetLedger
+	spent    Spend // guarded by l.mu
+	finished bool  // guarded by l.mu
 }
 
 // StartIntent opens the meter of one worker run.
@@ -237,16 +238,16 @@ func (m *IntentMeter) Record(u llm.Usage) {
 	m.spent, m.l.spent = addUsage(m.spent, u), addUsage(m.l.spent, u)
 }
 
-// Remaining is the run's effective remaining budget; zero once the wrap-up started.
+// Remaining is zero once the run finishes or task wrap-up starts.
 func (m *IntentMeter) Remaining() Budget {
 	l := m.l
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	parent := Budget{}
-	if !l.wrapup {
-		rem, res := l.task.Remaining(l.spent), WrapupMargin(l.task)
-		parent = Budget{left(rem.Tokens, res.Tokens), left(rem.Turns, res.Turns)}
+	if m.finished || l.wrapup {
+		return Budget{}
 	}
+	rem, res := l.task.Remaining(l.spent), WrapupMargin(l.task)
+	parent := Budget{left(rem.Tokens, res.Tokens), left(rem.Turns, res.Turns)}
 	return EffectiveBudget(l.intent.Remaining(m.spent), parent)
 }
 
@@ -256,10 +257,18 @@ func (m *IntentMeter) Exhausted() bool {
 	return r.Tokens == 0 || r.Turns == 0
 }
 
-// Finish folds the run into the task's per-worker average.
+// Finish closes the meter and samples a metered run exactly once. A run
+// cancelled before the first call must not dilute the worker cost estimate.
 func (m *IntentMeter) Finish() {
 	m.l.mu.Lock()
 	defer m.l.mu.Unlock()
+	if m.finished {
+		return
+	}
+	m.finished = true
+	if m.spent.Turns == 0 {
+		return
+	}
 	m.l.workerRuns++
 	m.l.workerSpent = Spend{m.l.workerSpent.Tokens + m.spent.Tokens, m.l.workerSpent.Turns + m.spent.Turns}
 }
@@ -298,17 +307,16 @@ func (m *PlannerMeter) Remaining() Budget {
 	l := m.l
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if m.finished {
+		return Budget{}
+	}
 	rem, res := l.task.Remaining(l.spent), WrapupMargin(l.task)
 	if m.wrapup {
-		tokens := rem.Tokens
-		if res.Tokens > 0 && tokens != Unlimited {
-			tokens = min(tokens, res.Tokens)
-		}
-		turns := rem.Turns
-		if res.Turns > 0 && turns != Unlimited {
-			turns = min(turns, res.Turns)
-		}
-		return Budget{tokens, turns}
+		// An early wrap-up can start with more than the reserve left.
+		// Charge the round itself against the reserve as well as the task.
+		// A zero margin means that dimension is unlimited.
+		own := NewBudget(res.Tokens, res.Turns)
+		return EffectiveBudget(own.Remaining(m.spent), rem)
 	}
 	if l.wrapup {
 		return Budget{}
@@ -381,7 +389,7 @@ func PlannerBudgetExhaustedBlocks(tool string) bool {
 }
 
 // WorkerBudgetWrapup is returned in place of a refused tool call.
-const WorkerBudgetWrapup = "[Budget reached] This intent's token/turn budget is used up; the tool call was not executed. Do not run any more commands or probes. Write back what you identified but have not persisted yet (insert_assets, record_fact, report_finding), then, in a single standalone sentence of plain text, summarize what you did and your key conclusions."
+const WorkerBudgetWrapup = "[Budget reached] This intent's token/turn budget is used up; the tool call was not executed. Do not run any more commands or probes. Write back what you identified but have not persisted yet (insert_assets, record_fact, report_finding). If you leave work unfinished, record it with record_fact, outcome incomplete, and a checkpoint that says what is already done, the path of the files it left in your work directory, the command that was running and the next step. Then, in a single standalone sentence of plain text, summarize what you did and your key conclusions."
 
 // PlannerBudgetWrapup is returned in place of a refused planner tool call when
 // the task budget is exhausted or the forced wrap-up round forbids the tool.

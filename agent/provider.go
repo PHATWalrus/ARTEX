@@ -12,6 +12,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,7 +21,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
@@ -65,6 +65,14 @@ type Config struct {
 	//   Mapped to top-level reasoning_effort for OpenAI, and to output_config.effort
 	//   for Anthropic.
 	ReasoningEffort string
+	// StripReasoningContent controls whether reasoning_content is removed from
+	// assistant messages in outgoing Chat Completions bodies (format=openai only):
+	//   "on"/"true"/"1"/"yes" = strip it — required by gateways that reject the
+	//        field on input with 422 extra_forbidden (Mistral, including behind
+	//        a proxy under a different host);
+	//   anything else ("", "off", ...) = keep the field — DeepSeek-style endpoints
+	//        require it echoed back verbatim. Empty is the default (no strip).
+	StripReasoningContent string
 	// Stream controls whether this profile uses the streaming (SSE) API. true (default)
 	// = streaming; false = true non-streaming (send stream:false, get the full JSON in
 	// one shot, via Provider.Complete). Non-streaming bypasses some gateways' broken
@@ -85,6 +93,9 @@ type Config struct {
 	// max_tokens outright with unsupported_parameter, while most compatible gateways
 	// accept only the former — so no auto-detection; the user picks per endpoint.
 	MaxTokensField string
+	// ExtraBody adds top-level fields to OpenAI Responses requests. Empty means
+	// the provider sends its normal request unchanged.
+	ExtraBody string
 	// SessionHeaderKey names the header used in custom mode; its value is the
 	// current logical session ID (or a recovered routing binding). Auto mode
 	// resolves endpoint defaults, and off sends no session header. A nonempty
@@ -424,7 +435,7 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	}
 	if c.HTTPTransport != nil {
 		qt := client.Transport.(quotaAwareTransport)
-		qt.base = c.HTTPTransport
+		qt.base = newLLMTimeoutTransport(c.HTTPTransport, LLMResponseHeaderTimeout(), LLMStreamIdleTimeout())
 		client.Transport = qt
 	}
 	if c.RedirectPolicy != nil {
@@ -463,6 +474,29 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		qt.base = &bedrockGatewayTransport{base: qt.base, baseURL: baseURL, token: apiKey, model: c.Model, headers: headers}
 		client.Transport = qt
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	if wireFormat == llm.FormatOpenAI {
+		// Keep the compatibility layer outside quotaAwareTransport so the LLM
+		// recorder still captures the provider's raw response body.
+		client.Transport = openAIContentCompatTransport{base: client.Transport}
+	}
+	extraBody, err := ParseExtraBody(c.ExtraBody)
+	if err != nil {
+		return nil, err
+	}
+	if len(extraBody) > 0 {
+		if wireFormat != llm.FormatOpenAIResponses {
+			return nil, errors.New("extra arguments require the OpenAI Responses format")
+		}
+		client.Transport = extraBodyTransport{base: client.Transport, extraBody: extraBody}
+	}
+	// Some gateways (Mistral, including behind a proxy under a different host)
+	// reject a reasoning_content field on input assistant messages with 422
+	// extra_forbidden, while reasoning models emit it on output and the SDK
+	// replays it in history. StripReasoningContent=on removes it from the wire
+	// body; DeepSeek-style providers keep it (default).
+	if wireFormat == llm.FormatOpenAI && c.shouldStripReasoningContent() {
+		client.Transport = reasoningStripTransport{base: client.Transport}
 	}
 	lc := llm.Config{
 		Format:     wireFormat,
@@ -503,43 +537,138 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	return &affinityProvider{inner: inner}, nil
 }
 
-// IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
-// billing, credit, or quota-exhaustion signals. Generic 429/rate-limit text,
-// authentication failures, network errors, and server failures are excluded.
-var nonFailoverHTTPStatus = regexp.MustCompile(`(?:status(?:\s+code)?|http(?:\s+status)?)\s*[=:]?\s*(?:401|403|5\d\d)\b`)
-var transientQuotaLimit = regexp.MustCompile(`(?i)(?:\b(?:rpm|tpm|rpd|qps)\b|quota[_\s-]*metric|rate[_\s-]*limit|too many requests|(?:requests?|tokens?)\s+(?:per|/)\s*(?:second|minute)|(?:per|/)\s*(?:second|minute)\s+(?:requests?|tokens?)|generate[_\s-]*requests[_\s-]*per[_\s-]*(?:minute|second)|tokens?[_\s-]*per[_\s-]*(?:minute|second))`)
+// reasoningStripTransport removes reasoning_content from assistant messages in
+// Chat Completions request bodies before they hit the wire. Norma's unified
+// model carries thinking blocks, and its OpenAI adapter serializes them as
+// reasoning_content on replay; gateways like Mistral reject that field on input
+// (422 extra_forbidden). The body is rewritten generically so every other
+// field — including tool_calls and the thinking-mode placeholder — survives
+// untouched. Installed only when the profile sets StripReasoningContent=on.
+type reasoningStripTransport struct{ base http.RoundTripper }
 
-func IsQuotaExhaustedMessage(message string) bool {
-	message = strings.ToLower(message)
-	// Authentication/authorization and provider-side 5xx failures never rotate,
-	// even when a gateway happens to echo a quota-looking phrase in the body.
-	if nonFailoverHTTPStatus.MatchString(message) {
-		return false
-	}
-	// Provider APIs frequently describe an ordinary rate limit as "quota
-	// exceeded", especially Google-style responses containing a quota metric.
-	// These limits recover with time and must stay on the current provider.
-	if transientQuotaLimit.MatchString(message) {
-		return false
-	}
-	markers := []string{
-		"insufficient_quota", "quota_exceeded", "quota exceeded", "quota exhausted", "quota has been exhausted",
-		"exceeded your current quota", "billing_hard_limit_reached",
-		"billing hard limit", "billing_not_active", "credit balance", "insufficient credit",
-		"insufficient balance", "balance is too low", "payment required", "status 402",
-		"insufficient funds", "out of credit", "credit used up", "in arrears",
-	}
-	for _, marker := range markers {
-		if strings.Contains(message, marker) {
-			return true
+func (t reasoningStripTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil && req.Body != http.NoBody && strings.Contains(req.URL.Path, "/chat/completions") {
+		body, err := io.ReadAll(req.Body)
+		req.Body.Close()
+		if err == nil {
+			var payload map[string]any
+			if json.Unmarshal(body, &payload) == nil {
+				changed := false
+				if msgs, ok := payload["messages"].([]any); ok {
+					for _, m := range msgs {
+						if msg, ok := m.(map[string]any); ok {
+							if _, present := msg["reasoning_content"]; present {
+								delete(msg, "reasoning_content")
+								changed = true
+							}
+						}
+					}
+				}
+				if changed {
+					if nb, merr := json.Marshal(payload); merr == nil {
+						body = nb
+					}
+				}
+			}
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			req.ContentLength = int64(len(body))
+			req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 		}
 	}
-	// gRPC RESOURCE_EXHAUSTED is overloaded for both account quota and ordinary
-	// request-rate limiting. Preserve it as an explicit exhaustion signal only
-	// when the same error does not identify a transient rate limit.
-	return strings.Contains(message, "resource_exhausted") &&
-		!strings.Contains(message, "rate limit") &&
-		!strings.Contains(message, "too many requests")
+	return t.base.RoundTrip(req)
+}
+
+// shouldStripReasoningContent reports whether outgoing Chat Completions bodies
+// get reasoning_content stripped from assistant messages, per the profile's
+// StripReasoningContent setting: on/true/1/yes strips; anything else keeps it.
+func (c Config) shouldStripReasoningContent() bool {
+	switch strings.ToLower(strings.TrimSpace(c.StripReasoningContent)) {
+	case "on", "true", "1", "yes":
+		return true
+	}
+	return false
+}
+
+// IsQuotaExhaustedMessage reports explicit balance, billing, credit, or
+// quota-exhaustion signals; see llmpolicy.IsQuotaExhaustedMessage.
+func IsQuotaExhaustedMessage(message string) bool {
+	return llmpolicy.IsQuotaExhaustedMessage(message)
+}
+
+// ParseExtraBody accepts only additional request fields, not fields that ARTEX
+// itself owns when constructing a Responses API call.
+func ParseExtraBody(raw string) (map[string]json.RawMessage, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	if len(raw) > 4096 {
+		return nil, errors.New("extra arguments exceed 4096 bytes")
+	}
+	var extra map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &extra); err != nil || extra == nil {
+		return nil, errors.New("extra arguments must be a JSON object")
+	}
+	for key := range extra {
+		switch key {
+		case "model", "input", "instructions", "tools", "tool_choice", "stream", "store", "prompt_cache_key", "max_output_tokens", "previous_response_id", "conversation":
+			return nil, fmt.Errorf("extra arguments cannot replace %q", key)
+		}
+	}
+	return extra, nil
+}
+
+func mergeExtraBody(req *http.Request, extra map[string]json.RawMessage) (*http.Request, error) {
+	if req.Method != http.MethodPost || !strings.HasSuffix(req.URL.Path, "/responses") {
+		return req, nil
+	}
+	if req.Body == nil {
+		return nil, errors.New("Responses request has no body")
+	}
+	raw, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read Responses request: %w", err)
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+		return nil, errors.New("Responses request is not a JSON object")
+	}
+	for key, value := range extra {
+		if current, exists := body[key]; exists {
+			var a, b bytes.Buffer
+			_ = json.Compact(&a, current)
+			_ = json.Compact(&b, value)
+			if !bytes.Equal(a.Bytes(), b.Bytes()) {
+				return nil, fmt.Errorf("extra arguments cannot replace request field %q", key)
+			}
+			continue // a same-origin redirect may resend an already-merged body
+		}
+		body[key] = value
+	}
+	merged, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("encode Responses request: %w", err)
+	}
+	copy := req.Clone(req.Context())
+	copy.Body = io.NopCloser(bytes.NewReader(merged))
+	copy.ContentLength = int64(len(merged))
+	copy.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(merged)), nil }
+	return copy, nil
+}
+
+// extraBodyTransport merges profile fields before the inner transport records
+// or sends a Responses request. The inner transport is already configured.
+type extraBodyTransport struct {
+	base      http.RoundTripper
+	extraBody map[string]json.RawMessage
+}
+
+func (t extraBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	req, err := mergeExtraBody(req, t.extraBody)
+	if err != nil {
+		return nil, err
+	}
+	return t.base.RoundTrip(req)
 }
 
 // quotaAwareTransport preserves Norma's normal retry behavior except for a 429
@@ -627,6 +756,7 @@ func requestBodySnapshot(req *http.Request) string {
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	ApplyLLMTransportTimeouts(transport)
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // empty = direct; no fallback to the HTTP_PROXY/HTTPS_PROXY env vars
@@ -650,7 +780,8 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string) (*http.Clie
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent)}}, nil
+	base := newLLMTimeoutTransport(transport, LLMResponseHeaderTimeout(), LLMStreamIdleTimeout())
+	return &http.Client{Transport: quotaAwareTransport{base: base, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent)}}, nil
 }
 
 // MaxUserAgentLen bounds a custom User-Agent value. Generous for real UA strings

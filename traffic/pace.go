@@ -32,18 +32,40 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 		return
 	}
 	id := f.ConnContext.ClientConn.Id
-	if egress.IsPaceMarker(f.Request.Header.Get("Proxy-Authorization")) {
+	auth := f.Request.Header.Get("Proxy-Authorization")
+	if egress.IsPaceMarker(auth) {
+		s.paced.Store(id, struct{}{})
+	}
+	if s.t != nil && s.t.chainedConn(f.ConnContext.ClientConn) {
+		// Bash in a sandbox worker reaches the recording proxy through its
+		// task's egress proxy: paced as local Bash with the marker is.
 		s.paced.Store(id, struct{}{})
 	}
 	f.Request.Header.Del("Proxy-Authorization")
 	if f.Request.Method == http.MethodConnect || f.Request.URL == nil {
 		return
 	}
+	if s.t != nil {
+		if route, ok := s.t.routes.Load(id); ok {
+			if err := route.(*upstreamRoute).tlsVerificationError(); err != nil {
+				// The recorder authenticated fingerprint TLS after its upstream
+				// handshake. Refuse before forwarding any HTTP bytes; the caller's
+				// synchronized error slot restores err instead of storing this 502.
+				f.Response = &mproxy.Response{StatusCode: http.StatusBadGateway, Header: make(http.Header)}
+				return
+			}
+		}
+		s.t.rememberFingerprintFlow(f)
+		s.t.rememberFlowTask(f)
+	}
 	if otherUpstream(f) {
 		f.UseSeparateClient = true
 	}
 	if _, marked := s.paced.Load(id); marked {
 		pace(f)
+	}
+	if s.t != nil {
+		s.t.rememberFlowStart(f)
 	}
 }
 
@@ -69,11 +91,23 @@ func otherUpstream(f *mproxy.Flow) bool {
 	return !strings.EqualFold(net.JoinHostPort(f.Request.URL.Hostname(), port), cc.ServerConn.Address)
 }
 
-// ClientDisconnected forgets a closed connection's mark, and asks for a sweep
-// of the request snapshots its flows may have left (rewrite_flow.go).
+// ClientConnected registers a new client connection, so its first request can
+// decide its upstream route (capture.go).
+func (s *sink) ClientConnected(c *mproxy.ClientConn) {
+	if s.t != nil {
+		s.t.connOpened(c)
+	}
+}
+
+// ClientDisconnected forgets a closed connection's mark and route, and asks
+// for a sweep of the request snapshots its flows may have left
+// (rewrite_flow.go).
 func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
 	if c != nil {
 		s.paced.Delete(c.Id)
+		if s.t != nil {
+			s.t.connClosed(c)
+		}
 	}
 	if s.t != nil {
 		s.t.snaps.requestSweep()

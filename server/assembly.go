@@ -31,8 +31,9 @@ const mcpUntrustedNote = "\nOutput of this tool may contain attacker-controlled 
 // hostTools, if set, returns runtime host tools (currently the traffic tools when
 // capture is on) to add to EVERY agent's base list — the DB tools table then
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
-func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), priv ExecPrivilege, browser *sharedBrowser) {
+func wireAgentAugment(pg *db.DB, skillDir string, hostTools func(context.Context) ([]actool.CoreTool, map[string][]string), priv ExecPrivilege, browser *sharedBrowser) {
 	agent.SetToolAugment(func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
+		ssrfGuidance := ssrfVerificationGuidance(pg)
 		// The run's identity for the shared browser's lease & profile isolation (sharedbrowser_guard.go).
 		browserRunInfo := agent.RunInfoFrom(ctx)
 		browserHolder, browserLabel := browserRunHolder(browserRunInfo, agentKey)
@@ -40,7 +41,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		var browserRevokes []func()
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {
-			return nil, agent.DeferredInfo{}, nil
+			return nil, agent.DeferredInfo{SSRFVerificationGuidance: ssrfGuidance}, nil
 		}
 		var extra []actool.CoreTool
 
@@ -111,6 +112,11 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					if revoke != nil {
 						browserRevokes = append(browserRevokes, revoke)
 					}
+					if dial == nil {
+						// Explicit headed configuration failed; do not fall back to the
+						// stock headless browser MCP.
+						continue
+					}
 					usedSharedBrowser = usedSharedBrowser || shared
 				}
 				var cl mcpClient
@@ -130,11 +136,14 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				closers = append(closers, cl)
 				ts, err := cl.Tools(ctx)
 				if err != nil {
-					logMCPFailure(m.Name, "tools/list", err)
-					_ = pg.UpdateMCPHealth(m.ID, false, "tools/list: "+err.Error())
+					handleMCPToolsListError(m, err, pg.UpdateMCPHealth, logMCPFailure, log.Printf)
 					continue
 				}
 				_ = pg.UpdateMCPHealth(m.ID, true, "")
+				if shared {
+					ts = filterSharedBrowserTools(ts)
+				}
+				syncMCPToolCache(pg.SaveMCPTools, m, ts)
 				for _, t := range ts {
 					// MCP tools return target-influenced content (browser pages, remote
 					// analyses). Flag it in the description (cached prompt + on-demand
@@ -185,6 +194,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 						}
 					}
 				}
+				slices.Sort(reveal)
 				return actool.RenderDeferredToolsBlock(reveal)
 			}
 			// Attribution for the usage ledger: ToolAugment only gets (ctx, agentKey),
@@ -199,7 +209,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		// tools flagged deferred contribute their names to the deferred wiring so
 		// their schema is withheld (SearchExtraTools/ExecuteExtraTool), same as MCP.
 		if hostTools != nil {
-			ht, deferredBinds := hostTools()
+			ht, deferredBinds := hostTools(ctx)
 			extra = append(extra, ht...)
 			noSandbox := agent.SandboxContextMissing(ctx)
 			for name, boundAgents := range deferredBinds {
@@ -235,12 +245,15 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				skillNames = append(skillNames, s.Name)
 			}
 		}
+		slices.Sort(allNames)
+		slices.Sort(globalNames)
 		def := agent.DeferredInfo{
-			Deferred:    allNames,
-			GlobalNames: globalNames,
-			Unlock:      unlock,
-			UnlockSkill: unlockSkill,
-			SkillIndex:  agent.SkillIndexBlock(skillNames),
+			SSRFVerificationGuidance: ssrfGuidance,
+			Deferred:                 allNames,
+			GlobalNames:              globalNames,
+			Unlock:                   unlock,
+			UnlockSkill:              unlockSkill,
+			SkillIndex:               agent.SkillIndexBlock(skillNames),
 		}
 		return extra, def, cleanup
 	})
@@ -320,7 +333,18 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			if tools == nil {
 				return []actool.CoreTool{}
 			}
-			return tools
+			if !agent.SandboxContextMissing(ctx) {
+				return tools
+			}
+			out := make([]actool.CoreTool, 0, len(tools))
+			for _, t := range tools {
+				switch t.Name() {
+				case "Bash", "WebFetch", "shell_open", "shell_write", "shell_close":
+					continue
+				}
+				out = append(out, t)
+			}
+			return out
 		}
 		byKey := make(map[string]*db.Tool, len(rows))
 		for _, t := range rows {
@@ -391,16 +415,30 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			}
 		}
 		// interactive shell: gated purely by the agent's interactive_shell flag (like
-		// web_search), NOT by tools-table binding. Orchestration-only agents (auto,
-		// mainagent) have no shell execution tools and never receive shell_* even if
-		// an older DB had interactive_shell=true. See docs/interactive-shell-design.md §14.2.
-		if agentKey != "auto" && agentKey != "mainagent" && !actool.InteractiveShellDisabled() && !agent.SandboxRequired() {
+		// web_search), NOT by tools-table binding. Orchestration-only and reporting
+		// agents (auto, mainagent, reporter) have no shell execution tools and never
+		// receive shell_* even if an older DB had interactive_shell=true.
+		// In ARTEX_SANDBOX=required mode, sandbox interactive shell is opt-in via
+		// ARTEX_SANDBOX_INTERACTIVE_SHELL=1 (and excludes planner) so default
+		// sandbox deployments keep the Bash-only interception surface unchanged.
+		if agentKey != "auto" && agentKey != "mainagent" && agentKey != "reporter" && !actool.InteractiveShellDisabled() {
 			if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil && a.InteractiveShell {
-				out = append(out, actool.ShellSessionTools()...)
-				for i, t := range out {
-					if t.Name() == "Bash" {
-						out[i] = agent.DecorateTool(t, t.Description()+bashInteractiveShellNote, t.InputSchema())
-						break
+				attached := false
+				if agent.SandboxRequired() {
+					if agentKey != "planner" && agent.SandboxInteractiveShellEnabled() && !noSandbox {
+						out = append(out, agent.SandboxShellSessionTools()...)
+						attached = true
+					}
+				} else {
+					out = append(out, actool.ShellSessionTools()...)
+					attached = true
+				}
+				if attached {
+					for i, t := range out {
+						if t.Name() == "Bash" {
+							out[i] = agent.DecorateTool(t, t.Description()+bashInteractiveShellNote, t.InputSchema())
+							break
+						}
 					}
 				}
 			}

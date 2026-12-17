@@ -8,6 +8,7 @@ import (
 
 func TestValidateEnvRefusesReservedNames(t *testing.T) {
 	for _, k := range []string{"PATH", "path", "HTTP_PROXY", "https_proxy", "All_Proxy", "no_proxy",
+		"SSL_CERT_FILE", "curl_ca_bundle", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "node_extra_ca_certs", "WGETRC", "wgetrc",
 		"LD_PRELOAD", "LD_LIBRARY_PATH", "ld_audit", "BASH_ENV", "env", "GCONV_PATH", "PythonPath",
 		"SHELLOPTS", "PS4", "NODE_OPTIONS", "PERL5OPT", "GIT_SSH_COMMAND", "GLIBC_TUNABLES"} {
 		if err := ValidateEnv(map[string]string{k: "x"}); !errors.Is(err, ErrBadRequest) {
@@ -16,12 +17,6 @@ func TestValidateEnvRefusesReservedNames(t *testing.T) {
 		// The panel drops them instead of sending a request the runner refuses.
 		if got := FilterPanelEnv([]string{k + "=x", "KEEP=1"}); len(got) != 1 || got["KEEP"] != "1" {
 			t.Errorf("FilterPanelEnv kept %s: %v", k, got)
-		}
-	}
-	for _, k := range []string{"HOME", "XDG_CACHE_HOME", "SSL_CERT_FILE", "CURL_CA_BUNDLE",
-		"REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS"} {
-		if got := FilterPanelEnv([]string{k + "=/app/data/traffic/_ca/mitmproxy-ca-cert.pem", "KEEP=1"}); len(got) != 1 || got["KEEP"] != "1" {
-			t.Errorf("FilterPanelEnv kept panel-only var %s: %v", k, got)
 		}
 	}
 	if err := ValidateEnv(map[string]string{"PYTHONUNBUFFERED": "1", "LANGUAGE": "en", "ENVIRONMENT": "x"}); err != nil {

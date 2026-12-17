@@ -16,7 +16,12 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 	root := t.TempDir()
 	b := NewDockerBackend(DockerConfig{WorkspaceRoot: root, AuditRoot: root})
 	labels := func(component string) map[string]string {
-		return map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "t1", LabelComponent: component}
+		// A worker created by this runner carries the policy mode; one without
+		// it is replaced (see TestDockerReplacesWorkerCreatedWithAnotherPolicyMode).
+		return map[string]string{
+			LabelManagedBy: ManagedByRunner, LabelTask: "t1", LabelComponent: component,
+			LabelLandlock: LandlockEnforce,
+		}
 	}
 	var proxyStarted, workerStarted, oldProxyRemoved atomic.Bool
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -27,7 +32,7 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 				map[string]any{"Id": "old-worker", "Labels": labels(ComponentWorker), "State": "exited"},
 			})
 		case "GET /networks/artex-task-t1":
-			_ = json.NewEncoder(w).Encode(map[string]any{"Internal": true, "Labels": labels(ComponentWorker)})
+			_ = json.NewEncoder(w).Encode(map[string]any{"Internal": true, "Driver": "bridge", "Options": fakeIsolatedBridgeOptions(), "Labels": labels(ComponentWorker)})
 		case "GET /networks/egress-net":
 			_, _ = w.Write([]byte("{}"))
 		case "GET /networks":
@@ -47,6 +52,8 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 		case "POST /containers/new-proxy/start":
 			proxyStarted.Store(true)
 			w.WriteHeader(http.StatusNoContent)
+		case "GET /containers/old-worker/json":
+			_, _ = w.Write([]byte(`{"HostConfig":{"ExtraHosts":[]}}`))
 		case "POST /containers/old-worker/start":
 			if !proxyStarted.Load() {
 				t.Error("worker started before the proxy was reconciled")
@@ -95,33 +102,33 @@ func TestResolveHostRootMatchesExactAndAncestorMounts(t *testing.T) {
 	}
 
 	cases := []struct {
-		name       string
-		mounts     []map[string]string
-		wantWS     string
-		wantAudit  string
+		name      string
+		mounts    []mountPair
+		wantWS    string
+		wantAudit string
 	}{
 		{
 			name: "parent named volume mount (arbitrary project name)",
-			mounts: []map[string]string{
-				{"Destination": "/app/data", "Source": "/var/lib/docker/volumes/artexx_data/_data"},
+			mounts: []mountPair{
+				{Type: "volume", Destination: "/app/data", Source: "/var/lib/docker/volumes/artexx_data/_data"},
 			},
 			wantWS:    "/var/lib/docker/volumes/artexx_data/_data/tasks",
 			wantAudit: "/var/lib/docker/volumes/artexx_data/_data/egress-audit",
 		},
 		{
 			name: "exact bind mounts",
-			mounts: []map[string]string{
-				{"Destination": "/app/data/tasks", "Source": "/host/repo/data/tasks"},
-				{"Destination": "/app/data/egress-audit", "Source": "/host/repo/data/egress-audit"},
+			mounts: []mountPair{
+				{Type: "bind", Destination: "/app/data/tasks", Source: "/host/repo/data/tasks"},
+				{Type: "bind", Destination: "/app/data/egress-audit", Source: "/host/repo/data/egress-audit"},
 			},
 			wantWS:    "/host/repo/data/tasks",
 			wantAudit: "/host/repo/data/egress-audit",
 		},
 		{
 			name: "exact mount wins over ancestor mount",
-			mounts: []map[string]string{
-				{"Destination": "/app/data", "Source": "/var/lib/docker/volumes/artex_data/_data"},
-				{"Destination": "/app/data/tasks", "Source": "/host/override/tasks"},
+			mounts: []mountPair{
+				{Type: "volume", Destination: "/app/data", Source: "/var/lib/docker/volumes/artex_data/_data"},
+				{Type: "bind", Destination: "/app/data/tasks", Source: "/host/override/tasks"},
 			},
 			wantWS:    "/host/override/tasks",
 			wantAudit: "/var/lib/docker/volumes/artex_data/_data/egress-audit",

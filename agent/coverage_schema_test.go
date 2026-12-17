@@ -15,6 +15,7 @@ func TestRecordCoveragePublishedContract(t *testing.T) {
 	// An existing installation can still have the old schema in its tools row.
 	stored := map[string]any{"type": "object", "properties": map[string]any{
 		"surface":            map[string]any{"type": "string", "description": "Operator surface guidance", "default": "/operator-default"},
+		"actor":              map[string]any{"type": "number", "description": "Operator actor guidance", "default": "reviewer"},
 		"discovery_artifact": map[string]any{"type": "object"},
 	}}
 	for _, tool := range []actool.CoreTool{base, DecorateTool(base, "Operator tool guidance", stored)} {
@@ -28,7 +29,16 @@ func TestRecordCoveragePublishedContract(t *testing.T) {
 			}
 		}
 		props := schema["properties"].(map[string]any)
-		for field, limit := range map[string]int{"surface": 200, "risk_area": 64, "evidence": 500, "reason": 500} {
+		actor, _ := props["actor"].(map[string]any)
+		if actor["type"] != "string" {
+			t.Errorf("actor must remain a string in the published schema, got %v", actor)
+		}
+		for _, required := range schema["required"].([]string) {
+			if required == "actor" {
+				t.Error("actor must remain optional")
+			}
+		}
+		for field, limit := range map[string]int{"surface": 200, "risk_area": 64, "vector": 64, "actor": 128, "evidence": 500, "reason": 500} {
 			p, _ := props[field].(map[string]any)
 			if p["maxLength"] != limit {
 				t.Errorf("%s maxLength = %v, want %d", field, p["maxLength"], limit)
@@ -66,6 +76,10 @@ func TestRecordCoveragePublishedContract(t *testing.T) {
 	if decorated.InputSchema()["properties"].(map[string]any)["surface"].(map[string]any)["default"] != "/operator-default" {
 		t.Fatal("operator default was lost")
 	}
+	actor, _ := decorated.InputSchema()["properties"].(map[string]any)["actor"].(map[string]any)
+	if actor["description"] != "Operator actor guidance" || actor["default"] != "reviewer" {
+		t.Fatal("operator actor annotations were lost")
+	}
 }
 
 func TestRecordCoverageContractWritesDiscovery(t *testing.T) {
@@ -79,7 +93,7 @@ func TestRecordCoverageContractWritesDiscovery(t *testing.T) {
 	ts := NewToolSet(d.Exploration(task.ExplorationID), "worker-1")
 	ts.SetTaskID(task.ID)
 	ts.SetAssetStore(d.Assets(), d.Companies())
-	input := `{"surface":"/api","risk_area":"route_discovery","outcome":"no_issue_found","evidence":"fixture fact 12","discovery_artifact":{"wordlist_run":{"wordlist":"routes.txt","entries_tested":50,"discovered":[]},"nested_paths":["/api/v1"],"parameters_tested":["id"],"method_matrix":["GET /api: 404"],"static_docs_js_reviewed":["app.js"]}}`
+	input := `{"surface":"/api","risk_area":"route_discovery","actor":"reviewer","outcome":"no_issue_found","evidence":"fixture fact 12","discovery_artifact":{"wordlist_run":{"wordlist":"routes.txt","entries_tested":50,"discovered":[]},"nested_paths":["/api/v1"],"parameters_tested":["id"],"method_matrix":["GET /api: 404"],"static_docs_js_reviewed":["app.js"]}}`
 	if r := callGuardTool(t, ts.recordCoverage(), input); r.IsError {
 		t.Fatalf("complete discovery rejected: %s", r.Flatten())
 	}
@@ -99,7 +113,7 @@ func TestRecordCoverageContractWritesDiscovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ledger.Entries) != 1 || ledger.Entries[0].Surface != "/api" || ledger.Entries[0].Evidence != "fixture fact 12" || ledger.Entries[0].Outcome != "no_issue_found" {
+	if len(ledger.Entries) != 1 || ledger.Entries[0].Surface != "/api" || ledger.Entries[0].Actor != "reviewer" || ledger.Entries[0].Evidence != "fixture fact 12" || ledger.Entries[0].Outcome != "no_issue_found" {
 		t.Fatalf("persisted coverage changed: %+v", ledger.Entries)
 	}
 }

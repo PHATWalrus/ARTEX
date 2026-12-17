@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/Autumn-27/artex/intercept"
@@ -29,6 +32,16 @@ type SandboxExecutor struct {
 	Mode          string
 	Runner        SandboxRunner
 	OnUnavailable func(taskID string, err error)
+	// CaptureCACert returns the recording proxy's CA certificate path while
+	// traffic capture is on, "" while it is off (Manager.ProxyCACert). Capture
+	// state is explicitly off only when CaptureToken also returns ""; if just
+	// one callback returns "", the state is unavailable.
+	CaptureCACert func() string
+	// CaptureToken returns the recording proxy's capture token
+	// (Manager.ProxyCaptureToken), or "" while capture is off. Each sandbox
+	// request with capture on carries it to the task's egress proxy, the only
+	// client the recording proxy opens the capture chain for.
+	CaptureToken func() string
 }
 
 var activeSandboxExecutor atomic.Pointer[SandboxExecutor]
@@ -69,6 +82,14 @@ type SandboxRunInfo struct {
 	RefreshScope func(context.Context) ([]string, []string, error)
 	// NetworkAccessRules only checks declarations. Existing target gates still enforce block rules.
 	NetworkAccessRules NetworkAccessRuleReader
+	// ResolveDeny, when non-nil, refreshes DenyRules on each sandbox execution
+	// or policy check, so a block rule saved mid-task applies to calls already
+	// in flight instead of waiting for a new run. An error means the rules
+	// could not be read: the run info is then unavailable, never the last
+	// rules read and never an empty list.
+	ResolveDeny func(context.Context) ([]sandbox.DenyRule, error)
+	// DenyRules are the block rules layered over the allowlists.
+	DenyRules []sandbox.DenyRule
 }
 
 type sandboxCtxKey struct{}
@@ -77,6 +98,7 @@ type sandboxCtxKey struct{}
 func WithSandboxRunInfo(ctx context.Context, info SandboxRunInfo) context.Context {
 	if SandboxRequired() && info.TaskID != "" {
 		ctx = intercept.WithRuntimeEgress(ctx)
+		recordSandboxProxyName(info.TaskID, sandbox.ProxyName(info.TaskID))
 	}
 	return context.WithValue(ctx, sandboxCtxKey{}, info)
 }
@@ -95,6 +117,15 @@ func CurrentSandboxRunInfo(ctx context.Context) (SandboxRunInfo, error) {
 		}
 	} else if info.ResolveScope != nil {
 		info.ScopeDomains, info.ScopeCIDRs = info.ResolveScope()
+	}
+	// Block rules refresh on the same path as scope, so a rule saved while a
+	// task is running applies to the next policy check instead of the next run.
+	if info.ResolveDeny != nil {
+		deny, err := info.ResolveDeny(ctx)
+		if err != nil {
+			return SandboxRunInfo{}, fmt.Errorf("NETWORK_POLICY_UNAVAILABLE: cannot read block rules: %w", err)
+		}
+		info.DenyRules = deny
 	}
 	return info, nil
 }
@@ -162,14 +193,46 @@ func ExecInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		Env:          sandbox.FilterPanelEnv(env),
 		ScopeDomains: info.ScopeDomains,
 		ScopeCIDRs:   info.ScopeCIDRs,
+		DenyRules:    info.DenyRules,
+		Capture:      SandboxCapture(ex),
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
+	if err == nil {
+		recordSandboxProxy(info.TaskID, resp.ProxyHosts...)
+	}
 	// A run deadline or task cancellation says nothing about runner health.
 	// Keep this guard even for runner implementations that wrap cancellation.
 	if err != nil && ctx.Err() == nil && sandbox.IsUnavailable(err) && ex.OnUnavailable != nil {
 		ex.OnUnavailable(info.TaskID, err)
 	}
 	return resp, err
+}
+
+// SandboxCaptureState returns capture on when both the CA path and token are
+// present and the CA is readable, explicit capture off when both are empty,
+// and unavailable when exactly one is empty or the CA cannot be used.
+func SandboxCaptureState(ex *SandboxExecutor) (*sandbox.ExecCapture, bool) {
+	if ex == nil || ex.CaptureCACert == nil || ex.CaptureToken == nil {
+		return nil, false
+	}
+	path, token := ex.CaptureCACert(), ex.CaptureToken()
+	if path == "" && token == "" {
+		return nil, true
+	}
+	if path == "" || token == "" {
+		return nil, false
+	}
+	pem, err := os.ReadFile(path)
+	if err != nil || len(pem) == 0 || len(pem) > sandbox.MaxCaptureCAPEMBytes {
+		return nil, false
+	}
+	return &sandbox.ExecCapture{CACertPEM: string(pem), Token: token}, true
+}
+
+// SandboxCapture is the capture state of an exec request.
+func SandboxCapture(ex *SandboxExecutor) *sandbox.ExecCapture {
+	capture, _ := SandboxCaptureState(ex)
+	return capture
 }
 
 // sandboxBashTool wraps the SDK Bash tool so all Bash invocations route through
@@ -253,8 +316,13 @@ func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 	pol, err := sandbox.NewEgressPolicy(info.TaskID, info.ScopeDomains, info.ScopeCIDRs, nil)
 	if err != nil {
 		pol, _ = sandbox.NewEgressPolicy(info.TaskID, nil, nil, nil)
+	} else if err := pol.SetDeny(info.DenyRules); err != nil {
+		// A block rule that cannot be parsed must not widen egress: an empty
+		// policy allows nothing. Reload stays wired, so a corrected scope or
+		// rule set is picked up without a new run.
+		pol, _ = sandbox.NewEgressPolicy(info.TaskID, nil, nil, nil)
 	}
-	if info.RefreshScope != nil || info.ResolveScope != nil {
+	if info.RefreshScope != nil || info.ResolveScope != nil || info.ResolveDeny != nil {
 		pol.Reload = func(ctx context.Context) (*sandbox.EgressPolicy, error) {
 			fresh, err := CurrentSandboxRunInfo(context.WithValue(ctx, sandboxCtxKey{}, info))
 			if err != nil {
@@ -264,44 +332,214 @@ func SandboxEgressPolicy(ctx context.Context) *sandbox.EgressPolicy {
 			if err != nil {
 				return nil, err
 			}
+			// A refresh must carry the block rules too: without this a policy
+			// rebuilt mid-task would silently drop every block rule it had.
+			if err := current.SetDeny(fresh.DenyRules); err != nil {
+				return nil, fmt.Errorf("refresh deny rules: %w", err)
+			}
 			return current, nil
 		}
 	}
 	return pol
 }
 
-// sandboxScopeDialContext wraps baseDial for one WebFetch tool instance. In
-// ARTEX_SANDBOX=required mode every TCP connection it opens validates and pins
-// the target IP via the task's sandbox.EgressPolicy (blocking non-scope IPs,
-// IMDS, loopback, RFC1918, and IPv6). It sees each hop on a direct connection;
-// through a proxy it only sees the proxy, and sandboxRedirectCheck checks the
-// hop.
-//
-// exemptAddr, when non-empty, is the host:port of the panel's recording proxy:
-// this WebFetch is configured with that proxy on purpose (every fetch is
-// recorded and target-gated), so the dial to the proxy itself is allowed. It is
-// a parameter rather than a process global so the exemption belongs to the tool
-// that actually carries the proxy: a WebFetch (or another panel tool) not
-// configured with the recording proxy still refuses a direct dial to it.
-func sandboxScopeDialContext(policy *sandbox.EgressPolicy, exemptAddr string, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return sandboxScopeDialContextDynamicExempt("WebFetch", func(context.Context) *sandbox.EgressPolicy { return policy }, exemptAddr, baseDial)
+// RecordingProxyPin makes dial open every upstream connection of the client
+// connection the caller has just opened to the recording proxy from local
+// RecordingProxyPin is the upstream pin callback of the recording proxy
+// (traffic.Traffic.PinUpstream). taskID attributes every exchange recorded on
+// the pinned connection ("" when unknown). dial checks target and opens the
+// address it approves with open, the proxy's own way out of this host (its
+// global egress proxy when one is set). release ends the pin.
+type RecordingProxyPin func(ctx context.Context, local net.Addr, taskID string, dial func(ctx context.Context, network, target string, open func(ctx context.Context, network, addr string) (net.Conn, error)) (net.Conn, error)) (release func(), err error)
+
+// RecordingProxyTaskURL mints a per-task HMAC-attributed proxy URL for
+// non-sandbox connections to the recording proxy (traffic.Traffic.TaskProxyURL).
+type RecordingProxyTaskURL func(rawURL, taskID string, paced bool) string
+
+// recordingProxy is the traffic recording proxy registered by
+// SetSandboxRecordingProxy: its host:port, the only proxy hop the sandbox
+// dialer opens without checking it as a target (see SandboxProxyHop), and the
+// pin that hands the proxy's own upstream dials to the task egress policy.
+type recordingProxyRegistration struct {
+	hop string
+	pin RecordingProxyPin
 }
 
-// SandboxScopeDialContext is the sandbox dialer for a panel tool that connects
-// out from the panel process; label names the tool in a refusal. It has no
-// recording-proxy exemption: only WebFetch is configured with that proxy.
+var (
+	recordingProxy        atomic.Pointer[recordingProxyRegistration]
+	recordingProxyTaskURL atomic.Pointer[RecordingProxyTaskURL]
+)
+
+// SetSandboxRecordingProxy registers the address of the panel's traffic
+// recording proxy (traffic.ProxyAddr, "http://127.0.0.1:8788" by default) and
+// its pin. In ARTEX_SANDBOX=required mode a panel tool that goes through this
+// proxy while capture is on dials it, not the target: the dial is a proxy hop,
+// and the sandbox dialer opens it for this exact host:port only. The proxy
+// would then resolve and dial the target itself, with no policy: the dialer
+// pins each such connection, so the proxy's upstream dials are made by the
+// task egress policy instead (sandboxScopeDialContextDynamic). "" or a nil pin
+// clears the registration: without a pin there is no hop.
+func SetSandboxRecordingProxy(proxyURL string, pin RecordingProxyPin) {
+	recordingProxy.Store(&recordingProxyRegistration{hop: proxyHostPort(proxyURL), pin: pin})
+	if proxyURL == "" || pin == nil {
+		recordingProxyTaskURL.Store(nil)
+	}
+}
+
+// SetRecordingProxyTaskURL registers the callback that mints per-task
+// authenticated proxy URLs for non-sandbox connections to the recording proxy.
+// Passing nil clears the registration.
+func SetRecordingProxyTaskURL(fn RecordingProxyTaskURL) {
+	if fn == nil {
+		recordingProxyTaskURL.Store(nil)
+		return
+	}
+	recordingProxyTaskURL.Store(&fn)
+}
+
+// RecordingProxyTaskURLFor returns proxyURL carrying per-task attribution
+// credentials when proxyURL matches the registered recording proxy, taskID is
+// non-empty, and a task URL signer is registered; otherwise it returns proxyURL
+// unchanged.
+func RecordingProxyTaskURLFor(proxyURL, taskID string, paced bool) string {
+	taskID = strings.TrimSpace(taskID)
+	if taskID == "" || SandboxProxyHop(proxyURL) == "" {
+		return proxyURL
+	}
+	fn := recordingProxyTaskURL.Load()
+	if fn == nil || *fn == nil {
+		return proxyURL
+	}
+	return (*fn)(proxyURL, taskID, paced)
+}
+
+// recordingProxyTaskID extracts the owning task id for traffic attribution from
+// ctx (RunInfo, TargetScope, SandboxRunInfo) or falls back to policy.TaskID.
+func recordingProxyTaskID(ctx context.Context, policy *sandbox.EgressPolicy) string {
+	if ctx != nil {
+		if ri := RunInfoFrom(ctx); ri.TaskID > 0 {
+			return strconv.FormatInt(ri.TaskID, 10)
+		}
+		if scope, ok := intercept.TargetScopeFromContext(ctx); ok {
+			if id := strings.TrimSpace(scope.TaskID); id != "" {
+				return id
+			}
+		}
+		if info, ok := SandboxRunInfoFromContext(ctx); ok {
+			if id := strings.TrimSpace(info.TaskID); id != "" {
+				return id
+			}
+		}
+	}
+	if policy != nil {
+		if id := strings.TrimSpace(policy.TaskID); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// SandboxProxyHop returns the host:port the sandbox dialer opens as a proxy
+// hop for a tool whose transport uses proxy: proxy's own address when it is
+// the registered recording proxy, "" for any other proxy or none. The target
+// URL and every redirect hop are checked against the task egress policy before
+// the request is sent (sandboxScopeWebFetchTool, sandboxRedirectCheck), as
+// they are behind any proxy, and the connection the proxy opens for them is
+// checked and pinned by the same policy.
+func SandboxProxyHop(proxy string) string {
+	reg := recordingProxy.Load()
+	if reg == nil || reg.hop == "" || reg.pin == nil {
+		return ""
+	}
+	if hop := proxyHostPort(proxy); hop == reg.hop {
+		return hop
+	}
+	return ""
+}
+
+// dialRecordingProxyHop opens the recording proxy for a panel tool and pins
+// the connection: every upstream connection the proxy opens for it is dialled
+// by the policy policyFn returns at that time (resolved, checked and pinned in
+// one place), under the values of the tool's own dial context. Without a
+// registered pin for hop the dial is refused, so a tool never reaches a proxy
+// that would dial unchecked.
+func dialRecordingProxyHop(ctx context.Context, label string, policy *sandbox.EgressPolicy, policyFn func(context.Context) *sandbox.EgressPolicy, hop, network string, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) (net.Conn, error) {
+	reg := recordingProxy.Load()
+	if reg == nil || reg.pin == nil || reg.hop != hop {
+		return nil, fmt.Errorf("sandbox %s blocked: the recording proxy %s cannot pin its upstream connections", label, hop)
+	}
+	if baseDial == nil {
+		baseDial = (&net.Dialer{}).DialContext
+	}
+	conn, err := baseDial(ctx, network, hop)
+	if err != nil {
+		return nil, err
+	}
+	values := context.WithoutCancel(ctx)
+	taskID := recordingProxyTaskID(ctx, policy)
+	release, err := reg.pin(ctx, conn.LocalAddr(), taskID, func(legCtx context.Context, network, target string, open func(ctx context.Context, network, addr string) (net.Conn, error)) (net.Conn, error) {
+		dialCtx, cancel := context.WithCancel(values)
+		defer cancel()
+		defer context.AfterFunc(legCtx, cancel)()
+		return sandboxScopeDialContextDynamic(label, policyFn, "", open)(dialCtx, network, target)
+	})
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("sandbox %s blocked: %w", label, err)
+	}
+	return &pinnedHopConn{Conn: conn, release: release}, nil
+}
+
+// pinnedHopConn ends the upstream pin of a recording proxy connection when
+// the connection closes.
+type pinnedHopConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *pinnedHopConn) Close() error {
+	c.once.Do(c.release)
+	return c.Conn.Close()
+}
+
+// proxyHostPort is the host:port net/http dials for an http proxy URL (a bare
+// host:port is read as http), or "" when raw is empty, is not http, carries
+// credentials or names no port.
+func proxyHostPort(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") || u.User != nil || u.Hostname() == "" || u.Port() == "" {
+		return ""
+	}
+	return net.JoinHostPort(u.Hostname(), u.Port())
+}
+
+// SandboxScopeDialContext wraps baseDial so every TCP connection a panel tool
+// makes in ARTEX_SANDBOX=required mode validates and pins the target IP via the
+// task's sandbox.EgressPolicy (blocking non-scope IPs, IMDS, loopback, RFC1918,
+// and IPv6). It sees each hop on a direct connection; through a proxy it only
+// sees the proxy, and sandboxRedirectCheck checks the hop. label names the tool
+// in a refusal.
 func SandboxScopeDialContext(label string, policy *sandbox.EgressPolicy, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return sandboxScopeDialContextDynamic(label, func(context.Context) *sandbox.EgressPolicy { return policy }, baseDial)
+	return SandboxScopeDialContextVia(label, policy, "", baseDial)
 }
 
-func sandboxScopeDialContextDynamic(label string, policyFn func(context.Context) *sandbox.EgressPolicy, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	return sandboxScopeDialContextDynamicExempt(label, policyFn, "", baseDial)
+// SandboxScopeDialContextVia is SandboxScopeDialContext for a transport whose
+// proxy is hop (SandboxProxyHop): a connection to exactly hop is opened through
+// baseDial as a pinned proxy hop (dialRecordingProxyHop), every other one is
+// checked as before.
+func SandboxScopeDialContextVia(label string, policy *sandbox.EgressPolicy, hop string, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return sandboxScopeDialContextDynamic(label, func(context.Context) *sandbox.EgressPolicy { return policy }, hop, baseDial)
 }
 
-// sandboxScopeDialContextDynamicExempt is the shared implementation of the
-// dynamic sandbox dialer; exemptAddr is empty unless the caller's transport
-// carries the panel's recording proxy.
-func sandboxScopeDialContextDynamicExempt(label string, policyFn func(context.Context) *sandbox.EgressPolicy, exemptAddr string, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
+func sandboxScopeDialContextDynamic(label string, policyFn func(context.Context) *sandbox.EgressPolicy, hop string, baseDial func(ctx context.Context, network, addr string) (net.Conn, error)) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		var policy *sandbox.EgressPolicy
 		if policyFn != nil {
@@ -310,6 +548,11 @@ func sandboxScopeDialContextDynamicExempt(label string, policyFn func(context.Co
 		if policy == nil {
 			return nil, fmt.Errorf("sandbox %s blocked: missing task egress policy", label)
 		}
+		if hop != "" && addr == hop {
+			// The recording proxy itself, not a target: the proxy connects to
+			// the target, and the pin makes that connection one of policy's.
+			return dialRecordingProxyHop(ctx, label, policy, policyFn, hop, network, baseDial)
+		}
 		host, portStr, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox %s blocked invalid target %q: %w", label, addr, err)
@@ -317,18 +560,6 @@ func sandboxScopeDialContextDynamicExempt(label string, policyFn func(context.Co
 		port, err := strconv.Atoi(portStr)
 		if err != nil || port <= 0 || port > 65535 {
 			return nil, fmt.Errorf("sandbox %s blocked invalid port %q", label, portStr)
-		}
-		// The transport's own recording proxy is an allowed dial target by
-		// design: WebFetch connects to it with the real target host inside the
-		// CONNECT. The proxy then applies its own gates (target gate, recording,
-		// pacing). Comparing the canonical host:port also covers a proxy URL that
-		// carries a scheme and credentials.
-		if exemptAddr != "" && net.JoinHostPort(host, portStr) == exemptAddr {
-			if baseDial != nil {
-				return baseDial(ctx, network, addr)
-			}
-			var d net.Dialer
-			return d.DialContext(ctx, network, addr)
 		}
 		pinnedIP, err := policy.ResolveAndCheck(ctx, host)
 		if err != nil {

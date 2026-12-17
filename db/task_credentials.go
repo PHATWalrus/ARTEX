@@ -1,16 +1,15 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
 )
 
-// TaskCredential is a per-task secret (#3, #766): declared by the user at task
-// creation (source=user), registered by the agent on the target (source=agent),
-// or recovered from the target (source=target). A target-supplied secret is for
-// that row's domain only. It is not a credential to replay at an identity
-// provider, a cloud API, or a package index.
+// TaskCredential is a per-task test account (#3): either declared by the user at
+// task creation (source=user, e.g. a program-provided alias account) or registered
+// by the agent itself and recorded so it is not forgotten (source=agent).
 //
 // Passwords are encrypted at rest (secrets.go) and masked by the HTTP API; the
 // agent tools read them decrypted. Anything injected into agent context transits to the LLM
@@ -21,7 +20,7 @@ type TaskCredential struct {
 	Domain    string    `json:"domain"`
 	Username  string    `json:"username"`
 	Password  string    `json:"password"`
-	Source    string    `json:"source"` // TaskCredentialSourceUser | Agent | Target
+	Source    string    `json:"source"` // "user" | "agent"
 	Note      string    `json:"note,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
@@ -38,40 +37,20 @@ type TaskCredentialInput struct {
 	Note     string
 }
 
-const (
-	TaskCredentialSourceUser   = "user"
-	TaskCredentialSourceAgent  = "agent"
-	TaskCredentialSourceTarget = "target"
-)
-
 var ErrTaskCredentialInvalid = errors.New("credential domain and username are required")
-
-func normalizeTaskCredentialSource(s string) string {
-	switch s {
-	case TaskCredentialSourceAgent, TaskCredentialSourceTarget:
-		return s
-	default:
-		return TaskCredentialSourceUser
-	}
-}
-
-// AgentWrittenCredentialSource is true for rows the agent stored, including
-// secrets recovered from the target. Those are framed together, away from
-// operator-declared accounts.
-func AgentWrittenCredentialSource(s string) bool {
-	return s == TaskCredentialSourceAgent || s == TaskCredentialSourceTarget
-}
 
 func (in TaskCredentialInput) normalize() (TaskCredentialInput, error) {
 	in.Domain = strings.TrimSpace(in.Domain)
 	in.Username = strings.TrimSpace(in.Username)
 	in.Password = strings.TrimSpace(in.Password)
 	in.Note = strings.TrimSpace(in.Note)
-	in.Source = normalizeTaskCredentialSource(in.Source)
+	if in.Source != "agent" {
+		in.Source = "user"
+	}
 	if in.Domain == "" || in.Username == "" {
 		return in, ErrTaskCredentialInvalid
 	}
-	if in.Password == "" && in.Source != TaskCredentialSourceUser {
+	if in.Password == "" && in.Source == "agent" {
 		return in, errors.New("agent-recorded credentials need the password that was set")
 	}
 	return in, nil
@@ -81,6 +60,10 @@ func (in TaskCredentialInput) normalize() (TaskCredentialInput, error) {
 // agent re-registering the same account overwrites the password in place instead
 // of piling up a second row.
 func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCredential, error) {
+	return upsertTaskCredential(context.Background(), d, taskID, in)
+}
+
+func upsertTaskCredential(ctx context.Context, q sqlExecQuerier, taskID int64, in TaskCredentialInput) (TaskCredential, error) {
 	in, err := in.normalize()
 	if err != nil {
 		return TaskCredential{}, err
@@ -90,7 +73,7 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 		return TaskCredential{}, err
 	}
 	var c TaskCredential
-	err = d.QueryRow(`
+	err = q.QueryRowContext(ctx, `
 		INSERT INTO task_credentials (task_id, domain, username, password, source, note)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (task_id, domain, username) DO UPDATE
@@ -108,7 +91,11 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 // TaskCredentials lists a task's credentials, oldest first (the user-declared
 // ones keep their position ahead of agent-discovered ones).
 func (d *DB) TaskCredentials(taskID int64) ([]TaskCredential, error) {
-	rows, err := d.Query(`
+	return d.TaskCredentialsContext(context.Background(), taskID)
+}
+
+func (d *DB) TaskCredentialsContext(ctx context.Context, taskID int64) ([]TaskCredential, error) {
+	rows, err := d.QueryContext(ctx, `
 		SELECT id, task_id, domain, username, password, source, note, created_at, updated_at
 		FROM task_credentials WHERE task_id = $1 ORDER BY id`, taskID)
 	if err != nil {
