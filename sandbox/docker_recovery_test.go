@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -165,5 +166,57 @@ func TestResolveHostRootMatchesExactAndAncestorMounts(t *testing.T) {
 				t.Errorf("resolveHostAuditRoot = %q, want %q", got, tc.wantAudit)
 			}
 		})
+	}
+}
+
+func TestRecoverPrunesEmptyLegacyTaskNetwork(t *testing.T) {
+	ctx := context.Background()
+	b := NewDockerBackend(DockerConfig{WorkspaceRoot: t.TempDir(), AuditRoot: t.TempDir()})
+	var deleted []string
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/containers/json":
+			_, _ = w.Write([]byte("[]"))
+		case r.Method == http.MethodGet && r.URL.Path == "/networks":
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{
+					"Name": "artex-task-legacy", "Driver": "bridge", "Internal": true,
+					"Labels":     map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "legacy"},
+					"Options":    map[string]string{"com.docker.network.enable_ipv4": "true"},
+					"Containers": map[string]any{},
+				},
+				map[string]any{
+					"Name": "artex-task-busy", "Driver": "bridge", "Internal": true,
+					"Labels":     map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "busy"},
+					"Options":    map[string]string{"com.docker.network.enable_ipv4": "true"},
+					"Containers": map[string]any{"cid-1": map[string]any{}},
+				},
+				map[string]any{
+					"Name": "artex-task-iso", "Driver": "bridge", "Internal": true,
+					"Labels":     map[string]string{LabelManagedBy: ManagedByRunner, LabelTask: "iso"},
+					"Options":    fakeIsolatedBridgeOptions(),
+					"Containers": map[string]any{},
+				},
+			})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/networks/"):
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/networks/"))
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(fake.Close)
+	transport := b.http.Transport.(*http.Transport)
+	transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", fake.Listener.Addr().String())
+	}
+	t.Cleanup(transport.CloseIdleConnections)
+
+	if _, err := b.Recover(ctx); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != "artex-task-legacy" {
+		t.Fatalf("deleted networks = %v, want [artex-task-legacy]", deleted)
 	}
 }

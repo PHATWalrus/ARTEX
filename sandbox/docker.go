@@ -474,7 +474,48 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 			log.Printf("[runner] recover: %v", err)
 		}
 	}
+	b.pruneLegacyTaskNetworks(ctx)
 	return n, nil
+}
+
+// pruneLegacyTaskNetworks removes empty runner-managed task networks created
+// before isolated bridge gateways were enforced so resumed tasks recreate them
+// with full host/bridge isolation rather than failing on upgrade.
+func (b *DockerBackend) pruneLegacyTaskNetworks(ctx context.Context) {
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/networks", nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return
+	}
+	var nets []struct {
+		Name       string
+		Driver     string
+		Internal   bool
+		Labels     map[string]string
+		Options    map[string]string
+		Containers map[string]any
+	}
+	decErr := json.NewDecoder(resp.Body).Decode(&nets)
+	resp.Body.Close()
+	if decErr != nil {
+		return
+	}
+	for _, nw := range nets {
+		tid := nw.Labels[LabelTask]
+		if nw.Labels[LabelManagedBy] != ManagedByRunner || ValidateTaskID(tid) != nil || len(nw.Containers) > 0 {
+			continue
+		}
+		if nw.Internal && nw.Driver == "bridge" && nw.Options[bridgeIPv4Mode] == "isolated" && nw.Options[bridgeInhibitIPv4] == "true" {
+			continue
+		}
+		dresp, derr := b.dockerDo(ctx, http.MethodDelete, "/networks/"+url.PathEscape(nw.Name), nil)
+		if derr == nil {
+			dresp.Body.Close()
+			log.Printf("[runner] recover: pruned legacy task network %s", nw.Name)
+		}
+	}
 }
 
 const (
